@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.6.0
+
+- **No open port, no visible key:** SimpleX now runs as the official library in a process of its own, connected to the bridge by a private pipe. Before, the `simplex-chat` program accepted commands from any program on the Mac, and its database key showed up in the process list.
+- **Tor-only before anything else:** the library is set to Tor and that setting is read back before it may connect. If it isn't right, it doesn't start.
+- **The bridge state is encrypted** (`state.enc`, AES-256-GCM, key derived from the one in the Keychain): waiting messages, contacts and message references. The old `state.json` is converted and deleted.
+- **Simpler install:** Intel Macs no longer have to build OpenSSL. The installer tests the library before it touches a running bridge, stops the old bridge before changing data, and backs up your data once.
+- `bun run verify` also checks that SimpleX accepts no connections and that no key is in the process list.
+- Removed: `SIMPLEX_BIN`, `SIMPLEX_PORT`, `UPDATE_SIMPLEX`.
+
+**Going back to 0.5.0** needs the backup `session-simplex-bridge-before-0.6.0` next to the data folder. Both the state file and the SimpleX database are converted, so 0.5.0 can't read them.
+
 ## 0.5.0
 
 - **Separate Tor circuits:** checking for your messages, each contact you write to and each file transfer now use their own circuit. Before, they shared one, so a malicious Tor exit could have linked your Session ID to the IDs of your contacts.

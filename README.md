@@ -24,7 +24,7 @@ People keep writing to your Session ID. Every message shows up in one SimpleX ch
 - **Nothing gets lost offline:** Session keeps messages for about 14 days, SimpleX relays hold your replies, and the bridge queues everything on disk. When the Mac comes back, it catches up in order.
 - **Runs in the background:** a LaunchAgent starts it at login and restarts it if it crashes. No Terminal window needed.
 - **Locked to you:** pairing uses a one-time SimpleX invitation. Only the profile that used it can control the bridge.
-- **Secrets in the Keychain:** the Session recovery phrase and the database key live in the macOS Keychain. The log never contains message text.
+- **Encrypted at home:** the bridge's data is encrypted, and the keys live in the macOS Keychain. The log never contains message text.
 - **No Homebrew needed.**
 
 ## Status
@@ -40,16 +40,15 @@ Early, personal-scale software: one Session account bridged to one SimpleX profi
 
 Reports from untested platforms are very welcome. Please open an issue.
 
-The automated tests (`bun run test`) run on every push on Linux and on macOS (Apple Silicon) runners. They test the bridge logic with stand-ins for Session and SimpleX, plus the Tor kill switch. They are not a full install on those systems, so the table above stays as it is.
+The automated tests (`bun run test`) run on every push on Linux and on macOS (Apple Silicon) runners. They test the bridge logic with stand-ins for Session and SimpleX, plus the Tor kill switch. A separate check loads the real SimpleX library on Intel and Apple Silicon Macs and on Linux. They are not a full install on those systems, so the table above stays as it is.
 
 ## Requirements
 
 - A recent macOS on Intel or Apple Silicon (tested on macOS 15)
 - SimpleX Chat on your phone or desktop
 - A Session account, or let the bridge create a new one
-- Intel Macs only: Apple's Command Line Tools (`xcode-select --install`), used to build OpenSSL once
 
-The installer fetches everything else: [Bun](https://bun.sh), the official `simplex-chat` CLI, Tor, and OpenSSL if the CLI needs it.
+The installer fetches everything else, each checked against a pinned SHA-256: [Bun](https://bun.sh), the official SimpleX library and Tor.
 
 ## Install
 
@@ -155,7 +154,7 @@ What that means in practice:
 | Part | How it's routed |
 |---|---|
 | Tor itself | The installer downloads the official [Tor Expert Bundle](https://www.torproject.org/download/tor/) from torproject.org and checks it against a pinned SHA-256. The bridge runs it as a child process with its own data directory, waits for it to finish connecting, and restarts it if it dies. |
-| SimpleX | `simplex-chat` runs with `--socks-proxy … --socks-mode always --host-mode onion`, so relays and file servers are reached through Tor, via their `.onion` addresses where available. |
+| SimpleX | The official SimpleX library runs in its own process. Before it may connect anywhere, it's set to use only Tor's SOCKS port, preferring `.onion` addresses, and the setting is read back. If that fails, it doesn't start. |
 | Session | Every `fetch()` in the process is forced through a local proxy that only talks to Tor's SOCKS port. Hostnames are resolved by Tor, never locally. This covers library requests that don't set a proxy themselves. |
 | Session seed nodes | Session.js fetches the node list over plain HTTP. The bridge upgrades this to HTTPS on port 4443 with the seeds' pinned certificates, as Session Desktop does, so a Tor exit relay can't serve a fake node list. |
 
@@ -167,11 +166,12 @@ You don't have to take this on trust. While the bridge runs:
 bun run verify
 ```
 
-This looks at the real network connections of the bridge, of `simplex-chat` and of Tor, and fails if:
+This looks at the real network connections of the bridge, of SimpleX and of Tor, and fails if:
 
-- the bridge or `simplex-chat` has any connection to something other than this computer (they may only talk to the local Tor port),
+- the bridge or SimpleX has any connection to something other than this computer (they may only talk to the local Tor port),
 - anything listens on a port that other computers can reach,
-- `simplex-chat` isn't started in Tor-only mode (`--socks-mode always`).
+- SimpleX isn't started in Tor-only mode, or accepts connections of any kind,
+- a secret key shows up in the process list.
 
 Tor itself is the only process allowed to connect outside, and the addresses it connects to are Tor relays, not Session or SimpleX servers. Finally it asks [check.torproject.org](https://check.torproject.org) through the bridge's Tor and expects "this is Tor" back (`bun run verify --offline` skips that request).
 
@@ -180,7 +180,7 @@ This is a snapshot of the connections open at that moment. For a continuous chec
 The same check by hand:
 
 ```bash
-for p in $(pgrep -f "src/main.ts") $(pgrep -f "simplex-chat -p"); do lsof -nP -a -p $p -iTCP; done
+for p in $(pgrep -f "src/main.ts") $(pgrep -f "simplex-host.ts"); do lsof -nP -a -p $p -iTCP; done
 lsof -nP -a -p $(pgrep -x tor) -iTCP -sTCP:ESTABLISHED
 ```
 
@@ -201,10 +201,11 @@ Read this before relying on the bridge.
 - **It breaks end-to-end encryption by design.** Messages are decrypted on the Mac and re-encrypted for the other network. Whoever controls the Mac can read them. Use FileVault and a strong login password.
 - **What servers learn:** thanks to Tor, no server learns your IP. Session's service nodes still see which Session ID is being checked or written to, and when. So can the Tor exit in front of them, because Session.js neither checks the nodes' certificates nor uses Session's onion routing, unlike the official apps. That's why every ID gets its own Tor circuit. Someone who watches many Tor exits could still match them by timing. SimpleX relays see what they always see, which is very little.
 - **What's stored:**
-  - **Keychain:** the Session recovery phrase and the SimpleX database passphrase. `simplex-chat` only accepts that passphrase as a command-line argument, so programs running on the Mac can see it in the process list while the bridge runs.
-  - **`~/Library/Application Support/session-simplex-bridge`** (mode 700): the encrypted SimpleX database, the bridge state (contact IDs and names, which forwarded message belongs to whom, and messages that are still waiting, which are not encrypted until they're delivered) and Tor's data. The SimpleX database keeps the last 30 days of the bridge chat. Older messages are deleted on the Mac, not on your phone (`KEEP_HISTORY_DAYS` changes that, `0` keeps everything).
+  - **Keychain:** the Session recovery phrase and the SimpleX database key. The key reaches SimpleX through a private pipe, never through the command line.
+  - **`~/Library/Application Support/session-simplex-bridge`** (mode 700): the SimpleX database and the bridge state (contacts, which forwarded message belongs to whom, messages that are still waiting). Both are encrypted. Not encrypted are files on their way through (deleted once they're delivered), `settings.env` and Tor's data. The SimpleX database keeps the last 30 days of the bridge chat. Older messages are deleted on the Mac, not on your phone (`KEEP_HISTORY_DAYS` changes that, `0` keeps everything).
   - **Forwarded files:** deleted once they're uploaded.
-- **The SimpleX control port is local but has no password.** `simplex-chat` listens on `127.0.0.1` and accepts any connection from this Mac, so other programs on it could read or write the bridge chat. Don't run the bridge on a computer you share.
+- **No open port.** SimpleX runs as part of the bridge, so other programs and web pages can't connect to it. The only thing the bridge listens on is its local way into Tor, which gives no access to messages.
+- **What this can't stop:** malware running under your user account. It could ask the Keychain for the same keys.
 - **Logs** contain metadata (shortened Session IDs, counts, errors), never message text.
 - **Your SimpleX profiles stay separate.** The bridge only knows its one chat with you. It can't tell which profile that is, or whether it's hidden.
 - **Back up the recovery phrase.** Show it with
@@ -221,7 +222,6 @@ Read this before relying on the bridge.
 | Check that only Tor is used | `bun run verify` |
 | Run the tests | `bun run test` |
 | Update the bridge | `git pull && ./install.sh` |
-| Update the SimpleX CLI to the version pinned here | `UPDATE_SIMPLEX=1 ./install.sh` |
 | Pair a different SimpleX profile | `bun run pair --reset` |
 | Uninstall, keep data | `./uninstall.sh` |
 | Uninstall and delete everything | `./uninstall.sh --purge` |
@@ -232,7 +232,8 @@ Re-running `./install.sh` is always safe. It keeps your identity, pairing, data 
 
 | Symptom | What to do |
 |---|---|
-| `simplex-chat does not start … libcrypto` | Intel Macs build OpenSSL from source. Install the Command Line Tools with `xcode-select --install`, then run `./install.sh` again. |
+| `The SimpleX library does NOT work here` | The installer tests the library before it touches the running bridge. Please open an issue with your macOS version and the lines above that message. |
+| Log says `Cannot read … state.enc` | The key in the Keychain doesn't match the data. The bridge doesn't start, so that nothing is overwritten. Restore the Keychain entry `session-simplex-bridge` / `simplex-db-key`, for example from a Time Machine backup. |
 | No answer to `/status`, log ends with `Waiting for Tor to connect…` | The bridge waits for Tor before starting SimpleX. Check the log for `[tor]` warnings. Networks that block Tor need Tor bridges; run your own Tor configured with bridges and point `TOR_SOCKS` at it. |
 | No messages arrive | Send `/status`. Check that the background item is allowed under **System Settings → General → Login Items & Extensions**. |
 | Log says `NO_PROXY is set … refuses to start` | You started the bridge by hand from a shell that has `NO_PROXY`. Use `env -u NO_PROXY -u no_proxy bun run start`. The background service is not affected. |
@@ -246,7 +247,7 @@ Same code, without launchd. On x86_64:
 ```bash
 bun install
 bun run scripts/fetch-tor.ts bin/tor      # or set TOR_SOCKS to your system Tor
-# put the simplex-chat CLI at bin/simplex-chat (or set SIMPLEX_BIN)
+bun run scripts/fetch-simplex.ts bin/simplex
 bun run setup                             # secrets go to a 0600 file
 bun run start                             # run under systemd or similar
 bun run pair                              # in a second terminal
@@ -273,8 +274,7 @@ On Linux, use `settings.env` or environment variables (these win over the file):
 | `TOR_SOCKS` | unset | Use an existing Tor instead of the bundled one |
 | `TOR_BIN` | `bin/tor/tor/tor` | Bundled tor binary |
 | `TOR_SOCKS_PORT` | `9250` | SOCKS port of the bundled Tor (localhost) |
-| `SIMPLEX_BIN` | `bin/simplex-chat` | SimpleX CLI binary |
-| `SIMPLEX_PORT` | `5225` | Local WebSocket port of the CLI |
+| `SIMPLEX_LIB_DIR` | `bin/simplex` | Where the SimpleX library is |
 | `SIMPLEX_BOT_NAME` | `Session` | Name of the bridge chat in SimpleX |
 | `POLL_INTERVAL_MS` | `5000` | How often Session is checked |
 | `SEND_GIVE_UP_MS` | `86400000` | How long failed replies are retried |
@@ -291,7 +291,10 @@ src/
   tor.ts         runs the bundled tor and tracks its connection state
   tor-proxy.ts   local HTTP→SOCKS proxy, fetch() kill switch, seed-node pinning
   seed-certs.ts  pinned certificates of Session's seed nodes
-  simplex.ts     runs simplex-chat and talks to its local WebSocket API
+  simplex.ts     starts simplex-host.ts and sends it commands
+  simplex-host.ts  runs the SimpleX library in its own process, Tor-only
+  simplex-check.ts  tests whether the library works on this computer
+  seal.ts        encrypts the state file
   circuit.ts     one Tor circuit per Session ID
   session-net.ts keeps retries from sending a message twice, finds moved Session nodes
   bridge.ts      forwarding, reply routing, commands, retry queues
@@ -305,8 +308,7 @@ src/
   pair.ts        shows the SimpleX pairing QR code
 scripts/
   fetch-tor.ts      downloads and verifies the Tor Expert Bundle
-  fetch-simplex.ts  downloads and verifies the SimpleX CLI
-  fetch-openssl.ts  provides libcrypto for simplex-chat without Homebrew
+  fetch-simplex.ts  downloads and verifies the SimpleX library
 patches/            longer poll timeout for Session.js (4 s is too short over Tor)
 test/               tests, some with the real Session.js on a fake network (no network needed)
 .github/workflows/  CI: type check and tests on Linux and macOS
@@ -322,11 +324,10 @@ Type-check with `bun run check`, run the tests with `bun run test`. See [CHANGEL
 
 This repository contains only the bridge's own code. The installer downloads these on the user's machine, under their own licenses:
 
-- [SimpleX Chat CLI](https://github.com/simplex-chat/simplex-chat) (AGPL-3.0)
+- [SimpleX Chat library](https://github.com/simplex-chat/simplex-chat-libs) (AGPL-3.0), which includes OpenSSL (Apache-2.0)
 - [Tor](https://gitlab.torproject.org/tpo/core/tor) (BSD-3-Clause)
-- [OpenSSL](https://github.com/openssl/openssl) (Apache-2.0)
 - the npm packages listed in `package.json`
 
-The bridge talks to the SimpleX CLI over its local WebSocket API and doesn't link to it.
+The SimpleX library is loaded at runtime and isn't part of this repository. If you distribute the bridge together with it, the AGPL-3.0 applies to the whole.
 
 Not affiliated with the Session or SimpleX Chat projects.

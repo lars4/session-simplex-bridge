@@ -5,7 +5,6 @@
 #   ./install.sh                  normal install
 #   KEEP_AWAKE=1 ./install.sh     also keep the Mac from sleeping while on power,
 #                                 so messages are forwarded overnight
-#   UPDATE_SIMPLEX=1 ./install.sh download the simplex-chat version pinned in this release
 #
 # Network: by default ALL traffic goes through Tor (a bundled tor is downloaded).
 #   TOR_SOCKS=127.0.0.1:9050 ./install.sh   use a Tor you already run instead
@@ -44,7 +43,7 @@ if [ -f "$PLIST" ] && [ ! -s "$SETTINGS" ]; then
   if [ -n "$OLD_SOCKS" ]; then set_setting TOR_SOCKS "$OLD_SOCKS"; fi
 fi
 for NAME in KEEP_AWAKE TOR_SOCKS READ_RECEIPTS HEALTH_ALERT_MINUTES KEEP_HISTORY_DAYS POLL_INTERVAL_MS SEND_TIMEOUT_MS \
-  SEND_GIVE_UP_MS SIMPLEX_BOT_NAME SIMPLEX_PORT TOR_SOCKS_PORT; do
+  SEND_GIVE_UP_MS SIMPLEX_BOT_NAME TOR_SOCKS_PORT; do
   # Set (even to nothing) means: remember it. NAME= ./install.sh removes a setting.
   if eval "[ -n \"\${$NAME+x}\" ]"; then eval "VALUE=\$$NAME"; set_setting "$NAME" "$VALUE"; fi
 done
@@ -85,49 +84,26 @@ if [ -z "$BUN" ]; then
 fi
 echo "    $("$BUN" --version) at $BUN"
 
-echo "==> SimpleX CLI"
-mkdir -p bin
-if [ ! -x bin/simplex-chat ] || [ "${UPDATE_SIMPLEX:-0}" = "1" ]; then
-  "$BUN" run scripts/fetch-simplex.ts "$DIR/bin/simplex-chat"
-  xattr -d com.apple.quarantine bin/simplex-chat 2>/dev/null || true
-fi
-# The macOS CLI is linked against Homebrew's OpenSSL. Instead of requiring Homebrew,
-# put libcrypto in bin/lib and point the binary there.
-LIBDIR="$DIR/bin/lib"
-bundle_openssl() {
-  local old
-  old="$(otool -L bin/simplex-chat 2>/dev/null | awk '/libcrypto\.3\.dylib/ {print $1; exit}')"
-  if [ -z "$old" ]; then
-    old="$(printf '%s' "$1" | grep -o '/[^ ]*libcrypto\.3\.dylib' | head -1)"
-  fi
-  [ -n "$old" ] || return 1
-  echo "    simplex-chat needs OpenSSL; bundling it (no Homebrew needed)"
-  if [ ! -f "$LIBDIR/libcrypto.3.dylib" ]; then
-    "$BUN" run scripts/fetch-openssl.ts "$LIBDIR" || return 1
-  fi
-  if [ "$old" != "@executable_path/lib/libcrypto.3.dylib" ] && xcode-select -p >/dev/null 2>&1; then
-    install_name_tool -change "$old" "@executable_path/lib/libcrypto.3.dylib" bin/simplex-chat 2>/dev/null || true
-  fi
-  codesign -f -s - "$LIBDIR/libcrypto.3.dylib" >/dev/null 2>&1 || true
-  codesign -f -s - bin/simplex-chat >/dev/null 2>&1 || true
-}
-run_cli() { DYLD_FALLBACK_LIBRARY_PATH="$LIBDIR" bin/simplex-chat -v 2>&1; }
-
-if ! VERSION="$(run_cli)"; then
-  if echo "$VERSION" | grep -q libcrypto || otool -L bin/simplex-chat 2>/dev/null | grep -q libcrypto; then
-    bundle_openssl "$VERSION" || true
-  fi
-  if ! VERSION="$(run_cli)"; then
-    echo "simplex-chat does not start:"
-    echo "$VERSION" | head -5
-    exit 1
-  fi
-fi
-echo "    $VERSION"
-
 echo "==> Dependencies"
 # Exactly the versions and checksums in bun.lock, nothing newer.
 "$BUN" install --frozen-lockfile
+
+echo "==> SimpleX"
+mkdir -p bin
+"$BUN" run scripts/fetch-simplex.ts "$DIR/bin/simplex"
+xattr -dr com.apple.quarantine bin/simplex 2>/dev/null || true
+# Tested before anything about the running bridge is touched.
+if ! CHECK="$("$BUN" run src/simplex-check.ts 2>&1)"; then
+  # Unsigned libraries are one possible reason, so sign them locally and try once more.
+  codesign -f -s - bin/simplex/libs/*.dylib bin/simplex/addon.node >/dev/null 2>&1 || true
+  if ! CHECK="$("$BUN" run src/simplex-check.ts 2>&1)"; then
+    echo "$CHECK" | tail -8
+    echo "    Stopped here. Your data hasn't been changed, and a running bridge keeps running until"
+    echo "    the next restart. Please report this together with your macOS version."
+    exit 1
+  fi
+fi
+echo "$CHECK" | tail -1
 
 echo "==> Tor"
 TORBIN="$DIR/bin/tor/tor/tor"
@@ -152,6 +128,39 @@ else
     fi
   fi
   echo "    $TORV (all traffic will go through Tor)"
+fi
+
+# From here on the old bridge must not run: it would write to the same files.
+wait_until_stopped() {
+  for _ in $(seq 1 30); do
+    launchctl print "gui/$(id -u)/$LABEL" >/dev/null 2>&1 || return 0
+    sleep 2
+  done
+  return 1
+}
+if launchctl print "gui/$(id -u)/$LABEL" >/dev/null 2>&1; then
+  echo "==> Stopping the running bridge"
+  launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
+  if ! wait_until_stopped; then
+    echo "    It didn't stop within a minute. Please run ./install.sh again."
+    exit 1
+  fi
+  # If this script is interrupted below, start the bridge again.
+  trap 'launchctl bootstrap "gui/$(id -u)" "$PLIST" >/dev/null 2>&1 || true' EXIT
+fi
+# The SimpleX program of versions before 0.6.0, in case it was left behind.
+pkill -f "$DIR/bin/simplex-chat " 2>/dev/null || true
+
+if [ -f "$DATA/state.json" ] && [ ! -f "$DATA/state.enc" ]; then
+  BACKUP="$DATA-before-0.6.0"
+  if [ ! -d "$BACKUP" ]; then
+    echo "==> Backing up your data"
+    cp -Rp "$DATA" "$BACKUP.tmp" && mv "$BACKUP.tmp" "$BACKUP"
+    chmod 700 "$BACKUP"
+    echo "    Saved in: $BACKUP"
+    echo "    It lets you go back to 0.5.0. Delete it once 0.6.0 works for you: like all versions"
+    echo "    before 0.6.0 it contains waiting messages and contact names unencrypted."
+  fi
 fi
 
 echo "==> Setup"
@@ -206,12 +215,15 @@ for _ in $(seq 1 30); do
   fi
   sleep 2
 done
+trap - EXIT
 if [ "$STARTED" != "1" ]; then
   echo "    Could not start the background service: ${ERR:-the old one is still stopping}"
   echo "    Try again in a minute: launchctl bootstrap gui/$(id -u) \"$PLIST\""
   exit 1
 fi
 echo "    Running. Log: $LOG"
+# Not needed anymore since 0.6.0.
+rm -rf bin/simplex-chat bin/simplex-chat.download bin/lib
 [ "$KEEP_AWAKE" = "1" ] && echo "    Keeps the Mac awake while it is on power."
 
 echo "==> Pairing"

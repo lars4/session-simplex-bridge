@@ -43,3 +43,21 @@ jobs:
       - name: Install dependencies
         run: bun install --frozen-lockfile
       - run: bun run check
+
+  # Loads the real SimpleX library, on Intel and Apple Silicon Macs and on Linux.
+  simplex:
+    name: SimpleX library (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15-intel, macos-latest, ubuntu-latest]
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.5
+      - run: bun install --frozen-lockfile
+      - run: bun run scripts/fetch-simplex.ts bin/simplex
+      - run: bun run check-simplex

@@ -39,13 +39,20 @@ function releaseLock() {
 
 ensureDirs();
 acquireLock();
-store.load();
 if (ignoredSettings.length) log.warn("Ignored unknown lines in settings.env:", ignoredSettings.join(", "));
 
 const mnemonic = getSecret("session-mnemonic");
 const dbKey = getSecret("simplex-db-key");
 if (!mnemonic || !dbKey) {
   log.error("Not set up yet. Run: bun run setup");
+  releaseLock();
+  process.exit(0); // exit 0 so launchd doesn't restart in a loop
+}
+try {
+  store.load(dbKey);
+} catch (e) {
+  log.error(errMsg(e));
+  log.error("The bridge doesn't start, so that it can't overwrite this file. Is the Keychain entry still the right one?");
   releaseLock();
   process.exit(0); // exit 0 so launchd doesn't restart in a loop
 }

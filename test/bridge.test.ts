@@ -9,7 +9,7 @@ const { store } = await import("../src/store.ts");
 const { Bridge } = await import("../src/bridge.ts");
 const { Health } = await import("../src/health.ts");
 ensureDirs();
-store.load();
+store.load("test key");
 
 let nextItem = 100, nextFile = 500;
 const sent: any[] = [];
@@ -113,7 +113,8 @@ fakeSimplex.onEvent({ type: "newChatItems", chatItems: [{ chatInfo: { type: "dir
 await tick();
 ok(session.sent.length === n, "messages from other SimpleX contacts ignored");
 store.flush();
-const saved = JSON.parse(fs.readFileSync(paths.state, "utf8"));
+const { open, stateKey } = await import("../src/seal.ts");
+const saved = JSON.parse(open(fs.readFileSync(paths.state), stateKey("test key")));
 ok(saved.owner.contactId === 9 && Object.keys(saved.refs).length > 0, "state persisted");
 ok((fs.statSync(paths.state).mode & 0o777) === 0o600, "state file is private (600)");
 

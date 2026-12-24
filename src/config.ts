@@ -18,10 +18,8 @@ export const ignoredSettings = loadSettings(path.join(dataDir, "settings.env"));
 export const config = {
   /** All state lives here: bridge state, SimpleX database, temporary files. */
   dataDir,
-  /** Path to the simplex-chat CLI binary (install.sh downloads it into ./bin). */
-  simplexBin: process.env.SIMPLEX_BIN ?? path.join(ROOT, "bin", "simplex-chat"),
-  /** Local WebSocket port of the SimpleX CLI. Bound to localhost only. */
-  simplexPort: num(process.env.SIMPLEX_PORT, 5225),
+  /** The SimpleX library (install.sh downloads it into ./bin/simplex). */
+  simplexLibDir: process.env.SIMPLEX_LIB_DIR ?? path.join(ROOT, "bin", "simplex"),
   /** Display name of the bridge in your SimpleX contact list (only you see it). */
   simplexBotName: process.env.SIMPLEX_BOT_NAME ?? "Session",
   /** How often to poll Session for new messages (ms). */
@@ -50,7 +48,9 @@ export const config = {
 };
 
 export const paths = {
-  state: path.join(config.dataDir, "state.json"),
+  state: path.join(config.dataDir, "state.enc"),
+  /** Unencrypted state of versions before 0.6.0. */
+  oldState: path.join(config.dataDir, "state.json"),
   secretsFile: path.join(config.dataDir, "secrets.json"),
   lock: path.join(config.dataDir, "bridge.lock"),
   pairingLink: path.join(config.dataDir, "pairing-link.txt"),

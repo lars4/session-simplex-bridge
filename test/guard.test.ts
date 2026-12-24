@@ -5,13 +5,14 @@ import { FakeSession, FakePoller } from "./fakes.ts";
 import { ensureDirs, paths, config } from "../src/config.ts";
 import { store } from "../src/store.ts";
 import { Bridge } from "../src/bridge.ts";
+import { open, stateKey } from "../src/seal.ts";
 
 ensureDirs();
 const ANNA = "05" + "a1".repeat(32), EVE = "05" + "e5".repeat(32), OLD = "05" + "0d".repeat(32);
 
 // Upgrade from 0.4.0: existing contacts keep getting their files.
-fs.writeFileSync(paths.state, JSON.stringify({ version: 1, sessionjs: {}, contacts: { [OLD]: { alias: "old", firstSeen: 1, lastSeen: 1 } }, active: OLD, refs: {}, toSimplex: [], toSession: [], pendingOwnerFiles: {}, sentFiles: {}, unread: {}, owner: { contactId: 7, pairedAt: 1 } }));
-store.load();
+fs.writeFileSync(paths.oldState, JSON.stringify({ version: 1, sessionjs: {}, contacts: { [OLD]: { alias: "old", firstSeen: 1, lastSeen: 1 } }, active: OLD, refs: {}, toSimplex: [], toSession: [], pendingOwnerFiles: {}, sentFiles: {}, unread: {}, owner: { contactId: 7, pairedAt: 1 } }));
+store.load("test key");
 ok(store.state.contacts[OLD].known && store.state.version === 2, "upgrade: people you already know stay known");
 
 const shown: any[] = [];
@@ -79,7 +80,7 @@ ok(shown.at(-1).text.includes("back") && downloads === 5, "/unblock lets them wr
 await say(9, "/block nobody");
 ok(shown.at(-1).text.startsWith("No contact matches"), "unknown name");
 store.flush();
-ok(JSON.parse(fs.readFileSync(paths.state, "utf8")).contacts[ANNA].blocked, "blocks survive a restart");
+ok(JSON.parse(open(fs.readFileSync(paths.state), stateKey("test key"))).contacts[ANNA].blocked, "blocks survive a restart");
 
 // Keeping things only as long as needed
 store.state.refs = { "1": { sessionId: ANNA, timestamp: now - 31 * 86_400_000 }, "2": { sessionId: ANNA, timestamp: now - 86_400_000 } };

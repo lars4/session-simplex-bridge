@@ -5,6 +5,7 @@ import fs from "node:fs";
 import qrcode from "qrcode-terminal";
 import { ensureDirs, paths } from "./config.ts";
 import { store } from "./store.ts";
+import { getSecret } from "./secrets.ts";
 
 const LABEL = "local.session-simplex-bridge";
 
@@ -13,6 +14,11 @@ function launchctl(...args: string[]) {
 }
 
 ensureDirs();
+const key = getSecret("simplex-db-key");
+if (!key) {
+  console.error("Not set up yet. Run ./install.sh");
+  process.exit(1);
+}
 
 if (process.argv.includes("--reset")) {
   const uid = process.getuid?.() ?? 0;
@@ -24,7 +30,7 @@ if (process.argv.includes("--reset")) {
   }
   // The old bridge saves its state while stopping, so wait for it before changing anything.
   for (let i = 0; i < 30 && managed && fs.existsSync(paths.lock); i++) await Bun.sleep(1000);
-  store.load();
+  store.load(key);
   store.state.owner = undefined;
   store.state.invitation = undefined;
   store.flush();
@@ -51,7 +57,7 @@ if (process.argv.includes("--reset")) {
 
 for (let i = 0; i < 60 && !fs.existsSync(paths.pairingLink); i++) {
   if (i === 0) {
-    store.load();
+    store.load(key);
     if (store.state.owner) {
       console.log("Already paired with your SimpleX profile. To pair again: bun run pair --reset");
       process.exit(0);

@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import { paths } from "./config.ts";
 import { log, errMsg } from "./log.ts";
+import { open, seal, stateKey } from "./seal.ts";
 
 export type SessionContact = {
   alias: string;
@@ -83,7 +84,7 @@ export type OutboundItem = {
   lastError?: string;
 };
 
-/** A file the owner sent in SimpleX that is still being downloaded by the CLI. */
+/** A file the owner sent in SimpleX that is still being downloaded by SimpleX. */
 export type PendingOwnerFile = {
   ownerItemId: number;
   to: string;
@@ -137,15 +138,23 @@ class Store {
   state: State = emptyState();
   private timer: ReturnType<typeof setTimeout> | undefined;
 
-  load() {
-    if (fs.existsSync(paths.state)) {
+  private key: Buffer | undefined;
+
+  /** `secret` is the SimpleX database passphrase; the key for the state file is derived from it. */
+  load(secret: string) {
+    this.key = stateKey(secret);
+    const file = [paths.state, paths.oldState].find((f) => fs.existsSync(f));
+    if (file) {
       try {
-        this.state = { ...emptyState(), ...JSON.parse(fs.readFileSync(paths.state, "utf8")) };
+        const raw = fs.readFileSync(file);
+        const text = file === paths.state ? open(raw, this.key) : raw.toString("utf8");
+        this.state = { ...emptyState(), ...JSON.parse(text) };
       } catch (e) {
         // Never silently start fresh: that would re-pair and lose the queue.
-        throw new Error(`Cannot read ${paths.state}: ${errMsg(e)}`);
+        throw new Error(`Cannot read ${file}: ${errMsg(e)}`);
       }
     }
+    if (file === paths.oldState) this.replaceOldState();
     this.pruneSeenHashes();
     this.dropOldTexts();
     if (this.state.version < 2) {
@@ -154,6 +163,17 @@ class Store {
       this.state.version = 2;
       this.flush();
     }
+  }
+
+  /** Before 0.6.0 the state was not encrypted. Remove that file once the new one is proven good. */
+  private replaceOldState() {
+    this.flush();
+    if (JSON.stringify(JSON.parse(open(fs.readFileSync(paths.state), this.key!))) !== JSON.stringify(this.state)) {
+      throw new Error("The encrypted state file could not be verified");
+    }
+    fs.rmSync(paths.oldState);
+    fs.rmSync(paths.oldState + ".tmp", { force: true });
+    log.info("The bridge's state is now stored encrypted");
   }
 
   /** Forget which old messages belonged to whom, and files Session has deleted by now. */
@@ -193,9 +213,10 @@ class Store {
       clearTimeout(this.timer);
       this.timer = undefined;
     }
+    if (!this.key) throw new Error("store.load() has to come first");
     try {
       const tmp = paths.state + ".tmp";
-      fs.writeFileSync(tmp, JSON.stringify(this.state), { mode: 0o600 });
+      fs.writeFileSync(tmp, seal(JSON.stringify(this.state), this.key), { mode: 0o600 });
       fs.renameSync(tmp, paths.state);
     } catch (e) {
       log.error("Could not save state:", errMsg(e));
@@ -222,7 +243,7 @@ class Store {
 
 export const store = new Store();
 
-/** Storage adapter for Session.js, persisted inside state.json. */
+/** Storage adapter for Session.js, persisted inside the state file. */
 export const sessionStorage = {
   get(key: string) {
     return store.state.sessionjs[key] ?? null;

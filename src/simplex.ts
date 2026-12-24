@@ -3,9 +3,10 @@ import path from "node:path";
 import type { Subprocess } from "bun";
 import { config, paths } from "./config.ts";
 import { log, errMsg } from "./log.ts";
+import type { FromHost, ToHost } from "./simplex-host.ts";
 
-// Runs the simplex-chat CLI as a child process and talks to it over its local
-// WebSocket API (https://github.com/simplex-chat/simplex-chat/tree/stable/bots).
+// Starts the SimpleX library in its own process (simplex-host.ts) and sends it commands
+// (https://github.com/simplex-chat/simplex-chat/tree/stable/bots).
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export type ChatResp = { type: string; [key: string]: any };
@@ -33,18 +34,19 @@ type Pending = {
   cmd: string;
 };
 
+const HOST = path.join(import.meta.dir, "simplex-host.ts");
+
 export class SimplexClient {
-  private proc: Subprocess | undefined;
-  private ws: WebSocket | undefined;
-  private corrId = 0;
-  private pending = new Map<string, Pending>();
+  private proc: Subprocess<"ignore", "pipe", "pipe"> | undefined;
+  private lastId = 0;
+  private pending = new Map<number, Pending>();
   private stopped = false;
   private restartDelay = 5000;
-  private connectingFor: Subprocess | undefined;
 
   connected = false;
   onEvent: (ev: ChatResp) => void = () => {};
   onConnected: () => void = () => {};
+  onFatal: () => void = () => {};
 
   /** socksProxy: "127.0.0.1:port" to route everything through Tor, with no direct fallback. */
   constructor(
@@ -58,81 +60,78 @@ export class SimplexClient {
 
   async stop() {
     this.stopped = true;
-    this.ws?.close();
-    if (this.proc && this.proc.exitCode === null) {
-      this.proc.kill("SIGTERM");
-      await Promise.race([this.proc.exited, Bun.sleep(5000)]);
-      if (this.proc.exitCode === null) this.proc.kill("SIGKILL");
-    }
+    if (this.proc) await this.end(this.proc);
   }
 
-  /** Restarts the CLI. It sends everything that is still waiting once it is back. */
+  /** Restarts SimpleX. It sends everything that is still waiting once it is back. */
   async restart() {
     const proc = this.proc;
     if (this.stopped || !proc || proc.exitCode !== null) return;
     this.restartDelay = 2000;
-    proc.kill("SIGTERM"); // the exit handler starts a new one
-    await Promise.race([proc.exited, Bun.sleep(10_000)]);
+    await this.end(proc); // the exit handler starts a new one
+  }
+
+  private async end(proc: Subprocess) {
+    if (proc.exitCode !== null) return;
+    try {
+      proc.send({ stop: true } satisfies ToHost);
+    } catch {
+      proc.kill("SIGTERM");
+    }
+    await Promise.race([proc.exited, Bun.sleep(8000)]);
     if (proc.exitCode === null) proc.kill("SIGKILL");
-  }
-
-  /** Lets SimpleX delete messages older than this from its database here (not on your phone). */
-  async setHistoryLimit(userId: number, days: number) {
-    await this.cmd(`/_ttl ${userId} ${Math.round(days * 86_400)}`);
-  }
-
-  /** Delivery status of the newest messages sent to a contact. */
-  async sentItems(contactId: number, count = 100): Promise<{ id: number; status: string }[]> {
-    const r = await this.cmd(`/_get chat @${contactId} count=${count}`);
-    return (r.chat?.chatItems ?? [])
-      .filter((i: any) => i.chatDir?.type === "directSnd" && i.content?.type === "sndMsgContent")
-      .map((i: any) => ({ id: i.meta.itemId, status: i.meta.itemStatus?.type ?? "" }));
   }
 
   private spawn() {
     if (this.stopped) return;
-    if (!fs.existsSync(config.simplexBin)) {
-      log.error(`simplex-chat not found at ${config.simplexBin}. Run install.sh first.`);
+    if (!fs.existsSync(path.join(config.simplexLibDir, "addon.node"))) {
+      log.error(`The SimpleX library is missing (${config.simplexLibDir}). Run ./install.sh`);
       this.scheduleRespawn();
       return;
     }
-    const args = [
-      config.simplexBin,
-      "-p", String(config.simplexPort),
-      "-d", paths.simplexDb,
-      "-k", this.dbKey,
-      "-y",
-      "--create-bot-display-name", config.simplexBotName,
-      "--create-bot-allow-files",
-      "--files-folder", paths.simplexFiles,
-      "--temp-folder", paths.simplexTmp,
-    ];
-    if (this.socksProxy) {
-      // All SMP/XFTP connections via Tor; prefer relays' .onion addresses.
-      args.push("--socks-proxy", this.socksProxy, "--socks-mode", "always", "--host-mode", "onion");
-    }
-    log.info("Starting SimpleX CLI");
-    // bin/lib holds the OpenSSL library install.sh bundles when Homebrew isn't installed.
-    const libDir = path.join(path.dirname(config.simplexBin), "lib");
-    const env = { ...process.env, DYLD_FALLBACK_LIBRARY_PATH: libDir };
-    const proc = Bun.spawn(args, { stdin: "ignore", stdout: "pipe", stderr: "pipe", env });
+    log.info("Starting SimpleX");
+    const proc = Bun.spawn([process.execPath, HOST, ...(this.socksProxy ? ["--socks", this.socksProxy] : ["--direct"])], {
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "pipe",
+      serialization: "json",
+      // A UTF-8 locale: the background service has none, and file names may need it.
+      env: {
+        HOME: process.env.HOME,
+        PATH: process.env.PATH,
+        TMPDIR: process.env.TMPDIR,
+        LANG: process.platform === "darwin" ? "en_US.UTF-8" : "C.UTF-8",
+      },
+      ipc: (m) => {
+        if (this.proc === proc) this.onHostMessage(m as FromHost);
+      },
+    });
     this.proc = proc;
-    this.pipeOutput(proc.stdout as ReadableStream<Uint8Array>, "out");
-    this.pipeOutput(proc.stderr as ReadableStream<Uint8Array>, "err");
-    proc.exited.then((code) => {
+    void this.pipeOutput(proc.stdout, "out");
+    void this.pipeOutput(proc.stderr, "err");
+    void proc.exited.then((code) => {
       if (this.proc !== proc) return;
-      if (!this.stopped) log.warn(`SimpleX CLI exited with code ${code}`);
-      this.setDisconnected(new Error("SimpleX CLI exited"));
+      if (!this.stopped) log.warn(`SimpleX stopped (code ${code})`);
+      this.setDisconnected(new Error("SimpleX stopped"));
       this.scheduleRespawn();
     });
-    void this.connectLoop(proc);
+    proc.send({
+      init: {
+        libDir: config.simplexLibDir,
+        dbPath: paths.simplexDb,
+        dbKey: this.dbKey,
+        filesFolder: paths.simplexFiles,
+        tempFolder: paths.simplexTmp,
+        botName: config.simplexBotName,
+      },
+    } satisfies ToHost);
   }
 
   private scheduleRespawn() {
     if (this.stopped) return;
     const delay = this.restartDelay;
     this.restartDelay = Math.min(this.restartDelay * 2, 5 * 60 * 1000);
-    log.info(`Restarting SimpleX CLI in ${Math.round(delay / 1000)}s`);
+    log.info(`Restarting SimpleX in ${Math.round(delay / 1000)}s`);
     setTimeout(() => this.spawn(), delay);
   }
 
@@ -152,57 +151,8 @@ export class SimplexClient {
     } catch {}
   }
 
-  private async connectLoop(proc: Subprocess) {
-    if (this.connectingFor === proc) return;
-    this.connectingFor = proc;
-    try {
-      for (let attempt = 0; !this.stopped && this.proc === proc && proc.exitCode === null; attempt++) {
-        try {
-          await this.openSocket();
-          this.restartDelay = 5000;
-          return;
-        } catch {
-          await Bun.sleep(attempt < 30 ? 1000 : 5000);
-        }
-      }
-    } finally {
-      if (this.connectingFor === proc) this.connectingFor = undefined;
-    }
-  }
-
-  private openSocket(): Promise<void> {
-    return new Promise((resolve, reject) => {
-      const ws = new WebSocket(`ws://127.0.0.1:${config.simplexPort}`);
-      let opened = false;
-      ws.onopen = () => {
-        opened = true;
-        this.ws = ws;
-        this.connected = true;
-        log.info("Connected to SimpleX CLI");
-        resolve();
-        try {
-          this.onConnected();
-        } catch (e) {
-          log.error("onConnected handler failed:", errMsg(e));
-        }
-      };
-      ws.onmessage = (e) => this.handleMessage(String(e.data));
-      ws.onerror = () => {
-        if (!opened) reject(new Error("WebSocket error"));
-      };
-      ws.onclose = () => {
-        if (!opened) return reject(new Error("WebSocket closed"));
-        if (this.ws !== ws) return;
-        if (!this.stopped) log.warn("Lost connection to SimpleX CLI");
-        this.setDisconnected(new Error("SimpleX connection closed"));
-        if (this.proc) void this.connectLoop(this.proc);
-      };
-    });
-  }
-
   private setDisconnected(err: Error) {
     this.connected = false;
-    this.ws = undefined;
     for (const [id, p] of this.pending) {
       clearTimeout(p.timer);
       p.reject(err);
@@ -210,44 +160,47 @@ export class SimplexClient {
     }
   }
 
-  private handleMessage(data: string) {
-    let msg: { corrId?: string; resp?: ChatResp };
-    try {
-      msg = JSON.parse(data);
-    } catch {
-      return;
-    }
-    const resp = msg.resp;
-    if (!resp || typeof resp.type !== "string") return;
-    if (msg.corrId && this.pending.has(msg.corrId)) {
-      const p = this.pending.get(msg.corrId)!;
-      this.pending.delete(msg.corrId);
-      clearTimeout(p.timer);
-      if (resp.type === "chatCmdError" || resp.type === "chatError") {
-        p.reject(new SimplexCommandError(p.cmd, resp));
-      } else {
-        p.resolve(resp);
+  private onHostMessage(m: FromHost) {
+    if ("ready" in m) {
+      this.connected = true;
+      this.restartDelay = 5000;
+      log.info("SimpleX is ready");
+      try {
+        this.onConnected();
+      } catch (e) {
+        log.error("onConnected handler failed:", errMsg(e));
       }
-      return;
-    }
-    try {
-      this.onEvent(resp);
-    } catch (e) {
-      log.error(`Handling SimpleX event ${resp.type} failed:`, errMsg(e));
+    } else if ("fatal" in m) {
+      log.error("SimpleX could not start:", m.fatal);
+      this.onFatal();
+    } else if ("event" in m) {
+      const ev = m.event as ChatResp;
+      try {
+        if (typeof ev?.type === "string") this.onEvent(ev);
+      } catch (e) {
+        log.error(`Handling SimpleX event ${ev.type} failed:`, errMsg(e));
+      }
+    } else {
+      const p = this.pending.get(m.id);
+      if (!p) return;
+      this.pending.delete(m.id);
+      clearTimeout(p.timer);
+      if (m.result) p.resolve(m.result as ChatResp);
+      else p.reject(new SimplexCommandError(p.cmd, { type: "chatCmdError", chatError: m.error }));
     }
   }
 
   cmd(cmd: string, timeoutMs = 120_000): Promise<ChatResp> {
-    const ws = this.ws;
-    if (!ws || !this.connected) return Promise.reject(new Error("SimpleX not connected"));
-    const corrId = String(++this.corrId);
+    const proc = this.proc;
+    if (!proc || !this.connected) return Promise.reject(new Error("SimpleX not connected"));
+    const id = ++this.lastId;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
-        this.pending.delete(corrId);
+        this.pending.delete(id);
         reject(new Error(`SimpleX command timed out (${cmd.split(" ")[0]})`));
       }, timeoutMs);
-      this.pending.set(corrId, { resolve, reject, timer, cmd });
-      ws.send(JSON.stringify({ corrId, cmd }));
+      this.pending.set(id, { resolve, reject, timer, cmd });
+      proc.send({ id, cmd } satisfies ToHost);
     });
   }
 
@@ -266,6 +219,19 @@ export class SimplexClient {
       connId: r.connection.pccConnId as number,
       agentConnId: r.connection.pccAgentConnId as string,
     };
+  }
+
+  /** Lets SimpleX delete messages older than this from its database here (not on your phone). */
+  async setHistoryLimit(userId: number, days: number) {
+    await this.cmd(`/_ttl ${userId} ${Math.round(days * 86_400)}`);
+  }
+
+  /** Delivery status of the newest messages sent to a contact. */
+  async sentItems(contactId: number, count = 100): Promise<{ id: number; status: string }[]> {
+    const r = await this.cmd(`/_get chat @${contactId} count=${count}`);
+    return (r.chat?.chatItems ?? [])
+      .filter((i: any) => i.chatDir?.type === "directSnd" && i.content?.type === "sndMsgContent")
+      .map((i: any) => ({ id: i.meta.itemId, status: i.meta.itemStatus?.type ?? "" }));
   }
 
   /** Sends one message to a contact; returns the SimpleX chat item id of the sent message. */

@@ -14,7 +14,7 @@ import { SessionNetwork, useStableTimestamps } from "../src/session-net.ts";
 import { ok, sleep, done } from "./util.ts";
 
 ensureDirs();
-store.load();
+store.load("test key");
 await ready;
 
 // Contacts with real keys, so the test can decrypt what they receive.

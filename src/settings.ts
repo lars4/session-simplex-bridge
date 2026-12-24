@@ -14,7 +14,6 @@ export const SETTINGS = [
   "SEND_TIMEOUT_MS",
   "SEND_GIVE_UP_MS",
   "SIMPLEX_BOT_NAME",
-  "SIMPLEX_PORT",
   "TOR_SOCKS_PORT",
 ] as const;
 

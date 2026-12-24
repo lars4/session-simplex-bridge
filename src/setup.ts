@@ -1,5 +1,6 @@
 // Interactive first-time setup: creates or imports the Session identity and the
 // SimpleX database passphrase. Safe to run again; it never overwrites without asking.
+import fs from "node:fs";
 import { Session, ready } from "@session.js/client";
 import { generateSeedHex } from "@session.js/keypair";
 import { encode, decode } from "@session.js/mnemonic";
@@ -18,7 +19,15 @@ function sessionIdFor(mnemonic: string): string {
 }
 
 ensureDirs();
-store.load();
+if (!getSecret("simplex-db-key")) {
+  if (fs.existsSync(paths.state)) {
+    console.error("There is bridge data on this computer, but its key is missing from the Keychain.");
+    console.error(`Restore the Keychain entry, or move ${config.dataDir} away to start fresh.`);
+    process.exit(1);
+  }
+  setSecret("simplex-db-key", randomPassphrase());
+}
+store.load(getSecret("simplex-db-key")!);
 await ready;
 
 console.log("\nSession → SimpleX bridge setup");
@@ -62,8 +71,6 @@ const name = ask(
 );
 if (name) store.state.sessionDisplayName = name.slice(0, 64);
 store.flush();
-
-if (!getSecret("simplex-db-key")) setSecret("simplex-db-key", randomPassphrase());
 
 console.log(`\nYour bridge's Session ID (share this one):\n\n  ${sessionIdFor(mnemonic)}\n`);
 if (config.secretsBackend === "keychain") {

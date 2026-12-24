@@ -22,7 +22,8 @@ const conns = parseLsof(good);
 ok(conns.length === 7, "parses every connection line: " + conns.length);
 const of = (pid: number) => conns.filter((c) => c.pid === pid);
 ok(judge("bridge", of(100)).fails.length === 0, "bridge with only local connections passes");
-ok(judge("simplex", of(200)).fails.length === 0, "SimpleX CLI listening on localhost passes");
+ok(judge("simplex", of(200)).fails.length === 1, "SimpleX must not listen at all, not even on localhost");
+ok(judge("simplex", of(200).filter((c) => c.state !== "LISTEN")).fails.length === 0, "SimpleX with only a connection to Tor passes");
 const torV = judge("tor", of(300));
 ok(torV.fails.length === 0 && torV.infos[0].startsWith("2 connection"), "Tor may connect outside: " + torV.infos[0]);
 

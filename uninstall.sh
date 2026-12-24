@@ -23,7 +23,7 @@ if [ "${1:-}" = "--purge" ]; then
   echo "phrase, nobody will be able to reach that Session ID again."
   read -r -p "Type DELETE to continue: " answer
   if [ "$answer" = "DELETE" ]; then
-    rm -rf "$DATA"
+    rm -rf "$DATA" "$DATA-before-0.6.0"
     security delete-generic-password -s session-simplex-bridge -a session-mnemonic >/dev/null 2>&1 || true
     security delete-generic-password -s session-simplex-bridge -a simplex-db-key >/dev/null 2>&1 || true
     rm -f "$HOME/Library/Logs/session-simplex-bridge.log"

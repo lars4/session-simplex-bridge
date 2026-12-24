@@ -2,11 +2,12 @@
 //   bun run verify              check the running bridge, then ask check.torproject.org
 //   bun run verify --offline    skip the check.torproject.org request
 //
-// It looks at the real network connections of the bridge, the SimpleX CLI and Tor
-// (using lsof): the bridge and the SimpleX CLI may only connect to this computer
-// (the local Tor port); only Tor itself may connect to the outside.
+// It looks at the real network connections of the bridge, SimpleX and Tor (using lsof):
+// the bridge and SimpleX may only connect to this computer (the local Tor port); only Tor
+// itself may connect to the outside. SimpleX must not accept connections at all.
 import fs from "node:fs";
 import { config, paths } from "./config.ts";
+import { getSecret } from "./secrets.ts";
 import { Tor } from "./tor.ts";
 import { startTorHttpProxy } from "./tor-proxy.ts";
 
@@ -55,7 +56,8 @@ export function judge(role: "bridge" | "simplex" | "tor", conns: Conn[]): Verdic
     const lh = splitEndpoint(c.local).host;
     const rh = c.remote ? splitEndpoint(c.remote).host : undefined;
     if (c.state === "LISTEN") {
-      if (!isLocalHost(lh)) v.fails.push(`listens on ${c.local}, reachable from other computers (should be 127.0.0.1 only)`);
+      if (role === "simplex") v.fails.push(`accepts connections on ${c.local} (it shouldn't at all)`);
+      else if (!isLocalHost(lh)) v.fails.push(`listens on ${c.local}, reachable from other computers (should be 127.0.0.1 only)`);
       continue;
     }
     if (c.proto === "UDP" && !c.remote) {
@@ -133,19 +135,22 @@ async function main() {
   }
   ok(`Bridge is running (pid ${bridgeProc.pid})`);
   const kids = descendants(all, bridgeProc.pid);
-  const simplex = kids.find((p) => p.command.includes("simplex-chat"));
+  const simplex = kids.find((p) => p.command.includes("simplex-host.ts"));
   const tor = kids.find((p) => /\/tor\s/.test(p.command + " ") && p.command.includes("--SocksPort"));
 
   // 2. How were the processes started?
-  if (!simplex) fail("The SimpleX CLI is not running.");
+  if (!simplex) fail("The SimpleX is not running.");
   else if (
-    /--socks-proxy\s+127\.0\.0\.1:\d+/.test(simplex.command) &&
-    /--socks-mode\s+always/.test(simplex.command)
+    /--socks\s+127\.0\.0\.1:\d+/.test(simplex.command) ||
+    (config.torExternalSocks && simplex.command.includes(`--socks ${config.torExternalSocks.replace(/^socks5h?:\/\//, "")}`))
   ) {
-    ok("SimpleX CLI is set to use only the local Tor port (--socks-mode always)");
+    ok("SimpleX is set to use only Tor (it refuses to start otherwise)");
   } else {
-    fail("SimpleX CLI is NOT started in Tor-only mode.");
+    fail("SimpleX is NOT started in Tor-only mode.");
   }
+  const secrets = [getSecret("simplex-db-key"), getSecret("session-mnemonic")].filter((x): x is string => !!x);
+  if (all.some((p) => secrets.some((s) => p.command.includes(s)))) fail("A secret key is visible in the process list.");
+  else ok("No secret key is visible in the process list");
   if (tor) {
     if (/--SocksPort\s+127\.0\.0\.1:\d+/.test(tor.command)) ok("Tor's SOCKS port is bound to 127.0.0.1 only");
     else fail("Tor's SOCKS port is not bound to 127.0.0.1.");
@@ -168,7 +173,7 @@ async function main() {
     const conns = parseLsof(lsofText);
     const of = (p?: number) => conns.filter((c) => c.pid === p);
     report("Bridge", judge("bridge", of(bridgeProc.pid)));
-    if (simplex) report("SimpleX CLI", judge("simplex", of(simplex.pid)));
+    if (simplex) report("SimpleX", judge("simplex", of(simplex.pid)));
     if (tor) report("Tor", judge("tor", of(tor.pid)));
   }
 
