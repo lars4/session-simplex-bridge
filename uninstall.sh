@@ -16,6 +16,9 @@ for OLD in "$HOME"/Library/LaunchAgents/*.session-simplex-bridge.plist; do
   rm -f "$OLD"
 done
 echo "Bridge stopped and removed from login items."
+# Otherwise the program watching it would raise an alarm.
+ALIVE="$(sed -n 's/^ALIVE_FILE=//p' "$DATA/settings.env" 2>/dev/null | tail -1)"
+if [ -n "$ALIVE" ]; then rm -f "${ALIVE/#\~/$HOME}"; fi
 
 if [ "${1:-}" = "--purge" ]; then
   echo
@@ -26,7 +29,7 @@ if [ "${1:-}" = "--purge" ]; then
     rm -rf "$DATA" "$DATA-before-0.6.0"
     security delete-generic-password -s session-simplex-bridge -a session-mnemonic >/dev/null 2>&1 || true
     security delete-generic-password -s session-simplex-bridge -a simplex-db-key >/dev/null 2>&1 || true
-    rm -f "$HOME/Library/Logs/session-simplex-bridge.log"
+    rm -f "$HOME/Library/Logs/session-simplex-bridge.log" "$HOME/Library/Logs/session-simplex-bridge.log.1"
     echo "All bridge data deleted."
   else
     echo "Kept your data."

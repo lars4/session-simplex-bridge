@@ -34,6 +34,8 @@ export const config = {
   healthAlertMinutes: num(process.env.HEALTH_ALERT_MINUTES, 30, 0),
   /** Delete the bridge chat's history on this computer after this many days. 0 keeps it forever. */
   keepHistoryDays: num(process.env.KEEP_HISTORY_DAYS, 30, 0),
+  /** Touched every minute while the bridge works, so another program can notice when it doesn't. */
+  aliveFile: process.env.ALIVE_FILE?.replace(/^~(?=\/)/, os.homedir()) || undefined,
   /** Where secrets are kept: "keychain" (macOS default) or "file". */
   secretsBackend:
     process.env.BRIDGE_SECRETS ?? (process.platform === "darwin" ? "keychain" : "file"),
@@ -52,6 +54,8 @@ export const paths = {
   /** Unencrypted state of versions before 0.6.0. */
   oldState: path.join(config.dataDir, "state.json"),
   secretsFile: path.join(config.dataDir, "secrets.json"),
+  /** The background service's log (macOS; set in install.sh). */
+  log: path.join(os.homedir(), "Library", "Logs", "session-simplex-bridge.log"),
   lock: path.join(config.dataDir, "bridge.lock"),
   pairingLink: path.join(config.dataDir, "pairing-link.txt"),
   simplexDb: path.join(config.dataDir, "simplex", "bridge"),

@@ -137,6 +137,18 @@ Change the time with `HEALTH_ALERT_MINUTES` (`0` turns the alerts off).
 
 The way to your phone is watched too. If messages for you sit in the SimpleX program for more than 5 minutes without leaving the Mac (its connection to the relay can go stale), the bridge restarts SimpleX, and next time Tor as well. The waiting messages are then sent. The log shows it as `stuck in SimpleX`.
 
+### If the bridge itself stops
+
+A stopped bridge can't tell you anything. Another program can: with `ALIVE_FILE` set, the bridge touches that file every minute. It only ever says `ok`, or `problem` when something hasn't worked for 30 minutes and may keep the bridge from reaching you.
+
+[macping](https://github.com/lars4/macping) watches such files and alerts you over Telegram:
+
+```bash
+ALIVE_FILE=~/.macping/alive/Bridge ./install.sh
+```
+
+These alerts go through Telegram, not through Tor and SimpleX. The file name is what Telegram gets to see, so choose one that says little.
+
 ## Tor: everything goes through Tor
 
 This is the core of the project, not an add-on. **Tor is on by default, and the bridge has been tested and works fully over Tor:** sending, receiving, files, pairing and catching up after being offline all run through Tor.
@@ -149,7 +161,7 @@ What that means in practice:
 - **No DNS leaks:** hostnames are resolved by Tor, never by your Mac.
 - **No bypass:** library requests that don't ask for a proxy are routed through Tor anyway. If `NO_PROXY` is set in the environment (Bun would then skip Tor for matching hosts), the bridge refuses to start.
 - **Your IDs aren't tied together:** checking for your messages, every contact you write to, and every file transfer use separate Tor circuits. A Tor exit that sees your Session ID doesn't also see who you write to.
-- **No fake node lists:** seed-node requests are upgraded to HTTPS with pinned certificates, so a Tor exit relay can't tamper with them.
+- **No fake node lists:** seed-node requests are upgraded to HTTPS with pinned certificates, so a Tor exit relay can't tamper with them. If one of Session's three seed nodes is down, the bridge asks the next.
 
 | Part | How it's routed |
 |---|---|
@@ -226,6 +238,10 @@ Read this before relying on the bridge.
 | Uninstall, keep data | `./uninstall.sh` |
 | Uninstall and delete everything | `./uninstall.sh --purge` |
 
+The log is limited to about 5 MB. When it gets bigger, its newest part moves to `session-simplex-bridge.log.1` and the log starts over.
+
+**New versions of Tor and SimpleX:** they are pinned, so they never change by themselves. Every Monday, GitHub Actions compares them with the newest releases and opens an issue called "Updates available" if something is out of date.
+
 Re-running `./install.sh` is always safe. It keeps your identity, pairing, data and settings.
 
 ## Troubleshooting
@@ -281,6 +297,7 @@ On Linux, use `settings.env` or environment variables (these win over the file):
 | `READ_RECEIPTS` | `on` | `off` = never tell Session senders that you read their messages |
 | `SEND_TIMEOUT_MS` | `180000` | Give up one attempt to send to Session after this long (it is retried) |
 | `KEEP_HISTORY_DAYS` | `30` | Delete the bridge chat's history on this computer after this many days (`0` = never). Quoting a message older than that no longer works. |
+| `ALIVE_FILE` | unset | File the bridge touches every minute, for a program that watches it ([details](#if-the-bridge-itself-stops)) |
 | `HEALTH_ALERT_MINUTES` | `30` | Warn in SimpleX when Session was unreachable this long (`0` = off) |
 
 ## How it works
@@ -298,6 +315,7 @@ src/
   circuit.ts     one Tor circuit per Session ID
   session-net.ts keeps retries from sending a message twice, finds moved Session nodes
   bridge.ts      forwarding, reply routing, commands, retry queues
+  alive.ts       sign of life for a program that watches the bridge
   delivery.ts    notices messages stuck in the SimpleX program
   settings.ts    reads settings.env
   health.ts      outage alerts and retry timing (pure logic, tested with a fake clock)
@@ -309,9 +327,10 @@ src/
 scripts/
   fetch-tor.ts      downloads and verifies the Tor Expert Bundle
   fetch-simplex.ts  downloads and verifies the SimpleX library
+  check-updates.ts  compares the pinned versions with the newest releases
 patches/            longer poll timeout for Session.js (4 s is too short over Tor)
 test/               tests, some with the real Session.js on a fake network (no network needed)
-.github/workflows/  CI: type check and tests on Linux and macOS
+.github/workflows/  CI on Linux and macOS, and a weekly check for new versions
 ```
 
 Every incoming message is written to disk before it's forwarded, and replies are queued until Session confirms them. Session.js records which messages it has already seen, so a restart never forwards anything twice.

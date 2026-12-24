@@ -82,9 +82,11 @@ const realFetch = globalThis.fetch;
   const proxy = await startTorHttpProxy({ host: "127.0.0.1", port: socksPort }, { isolation: "seed", isReady: () => true });
   forceFetchThroughProxy(proxy.url);
   const before = requests.length;
-  await fetch("http://seed1.getsession.org/json_rpc", { method: "POST", body: "{}" }).catch(() => {});
+  // Session.js asks the first seed three times.
+  for (let i = 0; i < 3; i++) await fetch("http://seed1.getsession.org/json_rpc", { method: "POST", body: "{}" }).catch(() => {});
   const seen = requests.slice(before);
-  ok(seen.length >= 1 && seen.every((r) => r.host === "seed1.getsession.org" && r.port === 4443), "seed request is upgraded to https:4443: " + JSON.stringify(seen));
+  ok(seen.length >= 1 && seen.every((r) => /^seed[123]\.getsession\.org$/.test(r.host) && r.port === 4443), "seed request is upgraded to https:4443: " + JSON.stringify(seen));
+  ok(new Set(seen.map((r) => r.host)).size === 3, "three tries reach three different seed nodes");
   proxy.close();
   globalThis.fetch = realFetch;
 }

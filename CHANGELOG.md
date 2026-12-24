@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.6.1
+
+- **Sign of life:** with `ALIVE_FILE`, the bridge touches a file every minute, so that another program (such as macping) can alert you when the bridge has stopped. Off by default.
+- **All three seed nodes are used.** Session.js always asks the first one, so the bridge couldn't start receiving while that one was down.
+- **The log is limited** to about 5 MB.
+- **Weekly update check:** GitHub Actions opens an issue when Tor, SimpleX or Session.js have a newer version than the pinned one.
+
 ## 0.6.0
 
 - **No open port, no visible key:** SimpleX now runs as the official library in a process of its own, connected to the bridge by a private pipe. Before, the `simplex-chat` program accepted commands from any program on the Mac, and its database key showed up in the process list.

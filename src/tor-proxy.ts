@@ -248,6 +248,11 @@ export function forceFetchThroughProxy(
   globalThis.fetch = guarded;
 }
 
+// Session.js knows three seed nodes but asks the first one every time, also when it is
+// down. It tries three times, so giving it the next one each time covers all of them.
+const SEEDS = Object.keys(SEED_CERTS);
+let nextSeed = 0;
+
 /**
  * Session.js asks the seed nodes for the list of Session nodes over plain HTTP.
  * Through Tor that would let an exit relay hand us a fake node list, so seed
@@ -266,8 +271,9 @@ function upgradeSeedRequest(
   } catch {
     return undefined;
   }
+  if (!SEED_CERTS[url.hostname] || url.protocol !== "http:") return undefined;
+  url.hostname = SEEDS[nextSeed++ % SEEDS.length];
   const ca = SEED_CERTS[url.hostname];
-  if (!ca || url.protocol !== "http:") return undefined;
   url.protocol = "https:";
   url.port = "4443";
   return {

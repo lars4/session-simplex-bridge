@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import type { Session, Poller } from "@session.js/client";
 import { config, paths } from "./config.ts";
-import { log, errMsg, shortId } from "./log.ts";
+import { log, errMsg, shortId, limitLog } from "./log.ts";
 import {
   store,
   type InboundItem,
@@ -15,6 +15,7 @@ import { DeliveryWatch, waitingItems } from "./delivery.ts";
 import { runSend, type SendContext } from "./send-context.ts";
 import { resetNodes } from "./session-net.ts";
 import { splitText, SIMPLEX_MAX_JSON } from "./split.ts";
+import { SignOfLife } from "./alive.ts";
 import { Health, pollDelay, sendDelay, formatDuration, type HealthEvent } from "./health.ts";
 
 // Session's file server rejects attachments above 10 MB.
@@ -79,6 +80,7 @@ export class Bridge {
   private mySessionId: string;
   private markingRead = new Set<string>();
   private delivery = new DeliveryWatch();
+  private alive = new SignOfLife(config.aliveFile);
   private waitingForPhone = 0;
   private lastSentAt = 0;
   /** The previous attempt per queued reply: it may still have succeeded after we gave up on it. */
@@ -116,7 +118,11 @@ export class Bridge {
     setInterval(() => {
       this.checkHealth();
       void this.checkDelivery();
+      this.alive.beat(!this.working());
+      limitLog(paths.log);
     }, 60_000);
+    this.alive.beat(false);
+    limitLog(paths.log);
     store.prune(config.keepHistoryDays);
     setInterval(() => store.prune(config.keepHistoryDays), 6 * 60 * 60_000);
     setInterval(() => {
@@ -159,6 +165,10 @@ export class Bridge {
   }
 
   // ---------------------------------------------------------------- Health alert
+
+  private working() {
+    return this.simplex.connected && this.network.isReady() && !this.lastPollError && !this.delivery.stuck;
+  }
 
   /** Runs every minute: tells you in SimpleX when Session has been unreachable for a while. */
   private checkHealth() {

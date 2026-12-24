@@ -31,6 +31,11 @@ export class DeliveryWatch {
     private maxPatience = 120,
   ) {}
 
+  /** True when even a restart hasn't got the messages out. */
+  get stuck() {
+    return this.attempts > 1;
+  }
+
   /** Call once a minute while the network is up. Counting checks keeps sleep time out of it. */
   tick(waiting: SentItem[]): DeliveryAction | undefined {
     const oldest = waiting[0]?.id;

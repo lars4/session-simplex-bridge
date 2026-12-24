@@ -1,0 +1,43 @@
+# Once a week: are Tor, SimpleX and Session.js still current? If not, open an issue (or
+# update the open one). GitHub then sends the repository owner an email.
+name: Updates
+
+on:
+  schedule:
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.5
+      - name: Compare versions
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TITLE: Updates available
+        run: |
+          code=0
+          bun run scripts/check-updates.ts > report.md || code=$?
+          cat report.md | tee -a "$GITHUB_STEP_SUMMARY"
+          if [ "$code" = 10 ]; then
+            open="$(gh issue list --state open --search "in:title \"$TITLE\"" --json number,title,body \
+              --jq "[.[] | select(.title == \"$TITLE\")][0] // empty")"
+            if [ -z "$open" ]; then
+              gh issue create --title "$TITLE" --body-file report.md
+            elif [ "$(jq -r .body <<< "$open" | tr -d '\r')" != "$(cat report.md)" ]; then
+              number="$(jq -r .number <<< "$open")"
+              gh issue edit "$number" --body-file report.md
+              gh issue comment "$number" --body "The list above has changed."
+            fi
+          elif [ "$code" != 0 ]; then
+            exit "$code"
+          fi
