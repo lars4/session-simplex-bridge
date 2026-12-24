@@ -43,7 +43,7 @@ if [ -f "$PLIST" ] && [ ! -s "$SETTINGS" ]; then
   OLD_SOCKS="$(sed -n 's/.*<key>TOR_SOCKS<\/key><string>\(..*\)<\/string>.*/\1/p' "$PLIST")"
   if [ -n "$OLD_SOCKS" ]; then set_setting TOR_SOCKS "$OLD_SOCKS"; fi
 fi
-for NAME in KEEP_AWAKE TOR_SOCKS READ_RECEIPTS HEALTH_ALERT_MINUTES POLL_INTERVAL_MS SEND_TIMEOUT_MS \
+for NAME in KEEP_AWAKE TOR_SOCKS READ_RECEIPTS HEALTH_ALERT_MINUTES KEEP_HISTORY_DAYS POLL_INTERVAL_MS SEND_TIMEOUT_MS \
   SEND_GIVE_UP_MS SIMPLEX_BOT_NAME SIMPLEX_PORT TOR_SOCKS_PORT; do
   # Set (even to nothing) means: remember it. NAME= ./install.sh removes a setting.
   if eval "[ -n \"\${$NAME+x}\" ]"; then eval "VALUE=\$$NAME"; set_setting "$NAME" "$VALUE"; fi
@@ -56,9 +56,32 @@ echo "==> Bun"
 BUN="$(command -v bun || true)"
 if [ -z "$BUN" ] && [ -x "$HOME/.bun/bin/bun" ]; then BUN="$HOME/.bun/bin/bun"; fi
 if [ -z "$BUN" ]; then
-  echo "Installing Bun (https://bun.sh)…"
-  curl -fsSL https://bun.sh/install | bash
+  # Official release, pinned version, checked against its SHA-256 (from the release's SHASUMS256.txt).
+  BUN_VERSION="1.4.5"
+  case "$(uname -m)" in
+    arm64) BUN_ZIP="bun-darwin-aarch64"; BUN_SHA="b5d6bc2e13caf14e57c89661e89efd073ff16165b41bfe43882616410609cd10" ;;
+    *)
+      if sysctl -n machdep.cpu.leaf7_features 2>/dev/null | grep -q AVX2; then
+        BUN_ZIP="bun-darwin-x64"; BUN_SHA="a4972e778cce4b6a194d7d289f326aa61576d71d80b7a53e9da2f3739566e5fd"
+      else
+        BUN_ZIP="bun-darwin-x64-baseline"; BUN_SHA="fb0121739a7e80e7511b6bfe4d2116422b48ba18a013acadef0c425348e95891"
+      fi ;;
+  esac
+  echo "    Installing Bun $BUN_VERSION into ~/.bun"
+  BUN_TMP="$(mktemp -d)"
+  curl -fL --progress-bar -o "$BUN_TMP/bun.zip" \
+    "https://github.com/oven-sh/bun/releases/download/bun-v$BUN_VERSION/$BUN_ZIP.zip"
+  if [ "$(shasum -a 256 "$BUN_TMP/bun.zip" | cut -d' ' -f1)" != "$BUN_SHA" ]; then
+    rm -rf "$BUN_TMP"
+    echo "    Checksum mismatch. The download was not used."
+    exit 1
+  fi
+  unzip -oq "$BUN_TMP/bun.zip" -d "$BUN_TMP"
+  mkdir -p "$HOME/.bun/bin"
+  mv "$BUN_TMP/$BUN_ZIP/bun" "$HOME/.bun/bin/bun"
+  rm -rf "$BUN_TMP"
   BUN="$HOME/.bun/bin/bun"
+  echo "    To type just \"bun\" in Terminal: echo 'export PATH=\"\$HOME/.bun/bin:\$PATH\"' >> ~/.zshrc"
 fi
 echo "    $("$BUN" --version) at $BUN"
 
@@ -103,7 +126,8 @@ fi
 echo "    $VERSION"
 
 echo "==> Dependencies"
-"$BUN" install
+# Exactly the versions and checksums in bun.lock, nothing newer.
+"$BUN" install --frozen-lockfile
 
 echo "==> Tor"
 TORBIN="$DIR/bin/tor/tor/tor"

@@ -2,6 +2,7 @@ import net from "node:net";
 import { log, errMsg } from "./log.ts";
 import { SEED_CERTS } from "./seed-certs.ts";
 import { currentSend } from "./send-context.ts";
+import { currentCircuit } from "./circuit.ts";
 
 // A tiny HTTP proxy on 127.0.0.1 that sends every request into Tor's SOCKS5 port.
 // Bun's fetch can only use HTTP proxies, and Tor only offers SOCKS for this, so
@@ -109,14 +110,22 @@ function splitHostPort(s: string, defaultPort: number): { host: string; port: nu
   return { host: m[1], port };
 }
 
+// Part of every circuit name. Bumping it makes all later requests use fresh circuits.
+let epoch = 0;
+
+/** The circuit name a request asks for (sent as the proxy username), if any. */
+function requestedCircuit(headerLines: string[]): string | undefined {
+  const line = headerLines.find((h) => /^proxy-authorization:\s*basic /i.test(h));
+  if (!line) return undefined;
+  const name = Buffer.from(line.replace(/^\S+\s*basic\s+/i, ""), "base64").toString().split(":")[0];
+  return /^[\w-]{1,100}$/.test(name) ? name : undefined;
+}
+
 /** Starts the proxy on a random localhost port. Returns its http:// URL. */
 export function startTorHttpProxy(
   socks: SocksTarget,
   opts: { isolation: string; isReady: () => boolean },
 ): Promise<{ url: string; close: () => void; newCircuit: () => void }> {
-  // Tor puts requests with different SOCKS usernames on different circuits.
-  // Bumping this counter makes every later request use a fresh circuit.
-  let epoch = 0;
   const server = net.createServer((client) => {
     let head = Buffer.alloc(0);
     client.on("error", () => {});
@@ -158,7 +167,8 @@ export function startTorHttpProxy(
             "\r\nConnection: close\r\n\r\n";
           firstBytes = Buffer.concat([Buffer.from(rewritten, "latin1"), body]);
         }
-        const { socket, rest } = await socksConnect(socks, host, port, `${opts.isolation}-${epoch}`);
+        const circuit = `${opts.isolation}-${requestedCircuit(headerLines) ?? `shared-${epoch}`}`;
+        const { socket, rest } = await socksConnect(socks, host, port, circuit);
         socket.on("error", () => client.destroy());
         client.on("close", () => socket.destroy());
         socket.on("close", () => client.destroy());
@@ -226,7 +236,13 @@ export function forceFetchThroughProxy(
     const send = currentSend();
     const signals = [timeout, base.signal, send && !send.stored ? send.signal : undefined];
     const signal = AbortSignal.any(signals.filter((s): s is AbortSignal => !!s));
-    return realFetch(upgraded?.url ?? input, { ...base, signal, proxy: proxyUrl } as RequestInit);
+    // The circuit name travels as the proxy username. Bun reuses open HTTPS connections only
+    // for the same username, but plain HTTP ones regardless of it, so those aren't reused.
+    const proxy = new URL(proxyUrl);
+    proxy.username = `${currentCircuit() ?? "shared"}-${epoch}`;
+    proxy.password = "x";
+    const keepalive = /^https:/i.test(url) ? base.keepalive : false;
+    return realFetch(upgraded?.url ?? input, { ...base, signal, keepalive, proxy: proxy.href } as RequestInit);
   }) as typeof fetch;
   Object.assign(guarded, realFetch);
   globalThis.fetch = guarded;

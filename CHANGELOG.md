@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.5.0
+
+- **Separate Tor circuits:** checking for your messages, each contact you write to and each file transfer now use their own circuit. Before, they shared one, so a malicious Tor exit could have linked your Session ID to the IDs of your contacts.
+- **`/block` and `/unblock`:** ignore someone completely. After blocking the current chat you pick the next one yourself, so a stranger can't take its place.
+- **Files from new senders** are listed but not downloaded until you answer them or send `/files <name>`. People you already had contact with aren't affected.
+- **History on the Mac is deleted after 30 days,** on the phone it stays. `KEEP_HISTORY_DAYS` changes this, `0` turns it off. **The first start of this version deletes what is already older.**
+- **Installer:** installs exactly the package versions in `bun.lock`. Bun itself is now a pinned version checked with SHA-256 instead of `curl | bash`.
+- **CI:** the GitHub Actions used are pinned to exact commits.
+
 ## 0.4.0
 
 Fixes from an audit. Each one has a test.

@@ -16,7 +16,7 @@ const sent: any[] = [];
 const cmds: string[] = [];
 const fakeSimplex: any = {
   connected: true, onEvent: null, onConnected: null,
-  start() {}, async activeUserId() { return 1; },
+  start() {}, async activeUserId() { return 1; }, async setHistoryLimit() {},
   async createInvitation() { return { link: "https://smp.example/i#test", connId: 42, agentConnId: "agent42" }; },
   async sendToContact(c: number, m: any) { const it = { itemId: nextItem++, fileId: m.filePath ? nextFile++ : undefined }; sent.push({ c, ...m, ...it }); return it; },
   async react(c: number, i: number, e: string) { cmds.push(`react ${i} ${e}`); },
@@ -57,6 +57,7 @@ ok(fwd && fwd.text.includes("*Anna Müller* · annamuller") && fwd.text.includes
 ok(store.state.toSimplex.length === 0, "queue drained");
 
 // 4. second contact with attachment and quote
+store.state.contacts[BEN] = { alias: "s" + "cccc", firstSeen: 1, lastSeen: 1, known: true }; // someone we have answered before
 session.emit("message", { id: "m2", type: "private", from: BEN, author: { displayName: "(05cc...cccc)" }, text: "pic", attachments: [{ id: "f1", name: "cat.jpg", metadata: { contentType: "image/jpeg" }, _key: new Uint8Array([1]), _digest: new Uint8Array([2]) }], replyToMessage: { text: "earlier msg" }, timestamp: 2000 });
 await tick(); await tick();
 const benMsg = sent.find((s) => s.text?.includes("pic"));

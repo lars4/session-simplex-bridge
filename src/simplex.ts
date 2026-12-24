@@ -76,6 +76,11 @@ export class SimplexClient {
     if (proc.exitCode === null) proc.kill("SIGKILL");
   }
 
+  /** Lets SimpleX delete messages older than this from its database here (not on your phone). */
+  async setHistoryLimit(userId: number, days: number) {
+    await this.cmd(`/_ttl ${userId} ${Math.round(days * 86_400)}`);
+  }
+
   /** Delivery status of the newest messages sent to a contact. */
   async sentItems(contactId: number, count = 100): Promise<{ id: number; status: string }[]> {
     const r = await this.cmd(`/_get chat @${contactId} count=${count}`);

@@ -7,6 +7,9 @@ export type SessionContact = {
   displayName?: string;
   firstSeen: number;
   lastSeen: number;
+  /** You have written to them (or fetched their files), so their files are downloaded by themselves. */
+  known?: boolean;
+  blocked?: boolean;
 };
 
 /** What a forwarded SimpleX message points back to, so quoting it replies to the right person. */
@@ -32,6 +35,9 @@ export type SerializedAttachment = {
   digest?: string; // base64
 };
 
+/** Files from someone you haven't answered yet. Fetched only when you ask for them. */
+export type HeldFiles = { from: string; timestamp: number; receivedAt: number; attachments: SerializedAttachment[] };
+
 /** A Session message waiting to be forwarded to SimpleX. */
 export type InboundItem = {
   hash: string;
@@ -44,6 +50,8 @@ export type InboundItem = {
   attachments: SerializedAttachment[];
   downloaded?: { path: string; name: string }[];
   failedAttachments?: number;
+  /** Descriptions of files that were not downloaded because the sender is new. */
+  heldFiles?: string[];
   tries: number;
   receivedAt: number;
   newContact?: boolean;
@@ -87,7 +95,7 @@ export type PendingOwnerFile = {
 };
 
 export type State = {
-  version: 1;
+  version: 1 | 2;
   /** Key/value storage used internally by Session.js (keys, last poll hashes, seen-message hashes). */
   sessionjs: Record<string, string>;
   /** Name shown to Session contacts (optional). */
@@ -103,14 +111,16 @@ export type State = {
   sentFiles: Record<string, string>;
   /** Timestamps of forwarded messages per Session ID that haven't been reported as read yet. */
   unread: Record<string, number[]>;
+  held: HeldFiles[];
 };
 
 const MAX_REFS = 3000;
+const HELD_TTL_MS = 14 * 24 * 60 * 60 * 1000; // Session deletes files after about 14 days
 const SEEN_HASH_TTL_MS = 30 * 24 * 60 * 60 * 1000; // Session keeps messages ~14 days
 
 function emptyState(): State {
   return {
-    version: 1,
+    version: 2,
     sessionjs: {},
     contacts: {},
     refs: {},
@@ -119,6 +129,7 @@ function emptyState(): State {
     pendingOwnerFiles: {},
     sentFiles: {},
     unread: {},
+    held: [],
   };
 }
 
@@ -137,6 +148,23 @@ class Store {
     }
     this.pruneSeenHashes();
     this.dropOldTexts();
+    if (this.state.version < 2) {
+      // Everyone you had contact with before 0.5.0 stays as trusted as they were.
+      for (const c of Object.values(this.state.contacts)) c.known = true;
+      this.state.version = 2;
+      this.flush();
+    }
+  }
+
+  /** Forget which old messages belonged to whom, and files Session has deleted by now. */
+  prune(historyDays: number, now = Date.now()) {
+    const cutoff = now - historyDays * 86_400_000;
+    if (historyDays > 0) {
+      for (const [k, r] of Object.entries(this.state.refs)) if (r.timestamp < cutoff) delete this.state.refs[k];
+    }
+    this.state.held = this.state.held.filter((h) => h.receivedAt > now - HELD_TTL_MS);
+    this.pruneSeenHashes();
+    this.save();
   }
 
   /** Versions before 0.4.0 kept the start of every forwarded message here, unencrypted. */

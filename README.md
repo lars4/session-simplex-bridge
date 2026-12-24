@@ -96,6 +96,7 @@ Are we still on for Friday?
 - **Reply to someone:** quote (swipe on) one of their messages and write your answer. Quoting one of your own messages writes to the same person again. If the bridge can't tell whose message you quoted, it sends nothing and tells you.
 - **A message without a quote** goes to the current chat. That's the last person you quoted or picked with `/to`; at the start it's the first person who writes. Messages from anyone else carry the hint `↩︎ quote to reply`.
 - **Files:** send photos, files or voice messages as usual. Session accepts up to 10 MB.
+- **Files from someone new** aren't downloaded until you answer them or send `/files <name>`. You see the file names first.
 - **✅** on your message means it reached Session. A failed send is retried after 5 s, 10 s, 20 s … then every 2 minutes, with a fresh Tor circuit from the second failure on. After 24 hours you get a notice. Replies to one person always arrive in the order you wrote them. `/status` shows why a reply is still waiting.
 - **Long messages** (over about 14 KB) arrive here in several numbered pieces, because SimpleX has a size limit.
 
@@ -106,6 +107,9 @@ Are we still on for Friday?
 | `/list` | All known Session contacts |
 | `/name <name> <new name>` | Rename a contact's short name |
 | `/read [name\|all]` | Tell people on Session that you read their messages ([details](#read-receipts)) |
+| `/block <name>` | Ignore someone completely. Or quote one of their messages and send `/block`. They aren't told. |
+| `/unblock <name>` | Undo that. What they sent in the meantime is gone. |
+| `/files <name>` | Download the files someone new has sent you (also works as a quote). Session keeps files for about 14 days. |
 | `/id` | Show the bridge's Session ID |
 | `/status` | Tor state, queues (with age, tries and last error of a waiting reply), last successful Session check |
 | `/help` | Help |
@@ -145,6 +149,7 @@ What that means in practice:
 - **No IP exposure:** Session's nodes and SimpleX's relays never see your IP address.
 - **No DNS leaks:** hostnames are resolved by Tor, never by your Mac.
 - **No bypass:** library requests that don't ask for a proxy are routed through Tor anyway. If `NO_PROXY` is set in the environment (Bun would then skip Tor for matching hosts), the bridge refuses to start.
+- **Your IDs aren't tied together:** checking for your messages, every contact you write to, and every file transfer use separate Tor circuits. A Tor exit that sees your Session ID doesn't also see who you write to.
 - **No fake node lists:** seed-node requests are upgraded to HTTPS with pinned certificates, so a Tor exit relay can't tamper with them.
 
 | Part | How it's routed |
@@ -194,10 +199,10 @@ Install-time options:
 Read this before relying on the bridge.
 
 - **It breaks end-to-end encryption by design.** Messages are decrypted on the Mac and re-encrypted for the other network. Whoever controls the Mac can read them. Use FileVault and a strong login password.
-- **What servers learn:** thanks to Tor, no server learns your IP. Session's service nodes (and the Tor exit in front of them) still see which Session ID is being checked and when, as with any Session client. SimpleX relays see what they always see, which is very little.
+- **What servers learn:** thanks to Tor, no server learns your IP. Session's service nodes still see which Session ID is being checked or written to, and when. So can the Tor exit in front of them, because Session.js neither checks the nodes' certificates nor uses Session's onion routing, unlike the official apps. That's why every ID gets its own Tor circuit. Someone who watches many Tor exits could still match them by timing. SimpleX relays see what they always see, which is very little.
 - **What's stored:**
   - **Keychain:** the Session recovery phrase and the SimpleX database passphrase. `simplex-chat` only accepts that passphrase as a command-line argument, so programs running on the Mac can see it in the process list while the bridge runs.
-  - **`~/Library/Application Support/session-simplex-bridge`** (mode 700): the encrypted SimpleX database, the bridge state (contact IDs and names, which forwarded message belongs to whom, and messages that are still waiting, which are not encrypted until they're delivered) and Tor's data. The SimpleX database keeps the history of the bridge chat.
+  - **`~/Library/Application Support/session-simplex-bridge`** (mode 700): the encrypted SimpleX database, the bridge state (contact IDs and names, which forwarded message belongs to whom, and messages that are still waiting, which are not encrypted until they're delivered) and Tor's data. The SimpleX database keeps the last 30 days of the bridge chat. Older messages are deleted on the Mac, not on your phone (`KEEP_HISTORY_DAYS` changes that, `0` keeps everything).
   - **Forwarded files:** deleted once they're uploaded.
 - **The SimpleX control port is local but has no password.** `simplex-chat` listens on `127.0.0.1` and accepts any connection from this Mac, so other programs on it could read or write the bridge chat. Don't run the bridge on a computer you share.
 - **Logs** contain metadata (shortened Session IDs, counts, errors), never message text.
@@ -275,6 +280,7 @@ On Linux, use `settings.env` or environment variables (these win over the file):
 | `SEND_GIVE_UP_MS` | `86400000` | How long failed replies are retried |
 | `READ_RECEIPTS` | `on` | `off` = never tell Session senders that you read their messages |
 | `SEND_TIMEOUT_MS` | `180000` | Give up one attempt to send to Session after this long (it is retried) |
+| `KEEP_HISTORY_DAYS` | `30` | Delete the bridge chat's history on this computer after this many days (`0` = never). Quoting a message older than that no longer works. |
 | `HEALTH_ALERT_MINUTES` | `30` | Warn in SimpleX when Session was unreachable this long (`0` = off) |
 
 ## How it works
@@ -286,6 +292,7 @@ src/
   tor-proxy.ts   local HTTP→SOCKS proxy, fetch() kill switch, seed-node pinning
   seed-certs.ts  pinned certificates of Session's seed nodes
   simplex.ts     runs simplex-chat and talks to its local WebSocket API
+  circuit.ts     one Tor circuit per Session ID
   session-net.ts keeps retries from sending a message twice, finds moved Session nodes
   bridge.ts      forwarding, reply routing, commands, retry queues
   delivery.ts    notices messages stuck in the SimpleX program

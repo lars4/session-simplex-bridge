@@ -34,6 +34,8 @@ export const config = {
   readReceipts: (process.env.READ_RECEIPTS ?? "on").toLowerCase() !== "off",
   /** Tell you in SimpleX when Session has been unreachable this long (minutes). 0 turns it off. */
   healthAlertMinutes: num(process.env.HEALTH_ALERT_MINUTES, 30, 0),
+  /** Delete the bridge chat's history on this computer after this many days. 0 keeps it forever. */
+  keepHistoryDays: num(process.env.KEEP_HISTORY_DAYS, 30, 0),
   /** Where secrets are kept: "keychain" (macOS default) or "file". */
   secretsBackend:
     process.env.BRIDGE_SECRETS ?? (process.platform === "darwin" ? "keychain" : "file"),

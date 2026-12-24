@@ -1,8 +1,10 @@
 import type { Session } from "@session.js/client";
 import { log, errMsg } from "./log.ts";
 import { currentSend, outsideSend } from "./send-context.ts";
+import { circuitFor, onCircuit } from "./circuit.ts";
 
-// Sits between Session.js and its network module and fixes three things:
+// Sits between Session.js and its network module. It puts every request on the Tor circuit
+// for the Session ID it reveals (see circuit.ts), and fixes three things:
 //
 // 1. Session.js sends every message twice: to the contact, then a copy to your own
 //    account (so your other devices show it). It reports failure if either one fails,
@@ -17,10 +19,16 @@ type Net = { onRequest(type: any, body: any): Promise<any> };
 const STORE = "/store"; // RequestType.Store
 
 export class SessionNetwork {
+  private inner: Net;
+
   constructor(
-    private inner: Net,
+    net: Net,
     private retryDelaysMs = [10_000, 60_000, 5 * 60_000],
-  ) {}
+  ) {
+    this.inner = {
+      onRequest: (type, body) => onCircuit(circuitFor(type, body), () => net.onRequest(type, body)),
+    };
+  }
 
   async onRequest(type: any, body: any): Promise<any> {
     const ctx = currentSend();

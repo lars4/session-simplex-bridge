@@ -57,6 +57,9 @@ const HELP = [
   "/who – show the current chat",
   "/list – Session contacts the bridge knows",
   "/name <name> <new name> – rename a contact",
+  "/block <name> – ignore someone completely (or quote their message and send /block)",
+  "/unblock <name> – undo that",
+  "/files <name> – download files from someone new",
   "/id – the Session ID people can write to",
   "/read [name|all] – tell people on Session that you read their messages",
   "/status – queue and connection status",
@@ -114,6 +117,8 @@ export class Bridge {
       this.checkHealth();
       void this.checkDelivery();
     }, 60_000);
+    store.prune(config.keepHistoryDays);
+    setInterval(() => store.prune(config.keepHistoryDays), 6 * 60 * 60_000);
     setInterval(() => {
       void this.pumpToSimplex();
       void this.pumpToSession();
@@ -202,11 +207,26 @@ export class Bridge {
 
   private onSessionMessage(m: SessionMessage) {
     if (m.from === this.mySessionId) return;
+    if (store.state.contacts[m.from]?.blocked) return log.info(`Ignored a message from ${shortId(m.from)} (blocked)`);
     const groupId = m.type === "group" ? m.groupId : undefined;
     const newContact = !store.state.contacts[m.from];
     this.touchContact(m.from, m.author?.displayName);
-    if (!store.state.active && !groupId) store.state.active = m.from;
+    // Only the very first contact becomes the current chat by itself. Later (e.g. after
+    // blocking the current one) you choose, so a stranger can't slip in there.
+    if (!store.state.active && !groupId && Object.keys(store.state.contacts).length === 1) {
+      store.state.active = m.from;
+    }
     if (!groupId) this.trackUnread(m.from, m.timestamp);
+
+    let attachments = m.attachments.map(serializeAttachment);
+    let heldFiles: string[] | undefined;
+    if (attachments.length && !store.state.contacts[m.from].known) {
+      heldFiles = attachments.map(describeFile);
+      store.state.held.push({ from: m.from, timestamp: m.timestamp, receivedAt: Date.now(), attachments });
+      // Bounded, so nobody can fill up the state file.
+      if (store.state.held.length > 200) store.state.held.splice(0, store.state.held.length - 200);
+      attachments = [];
+    }
 
     const item: InboundItem = {
       hash: m.id,
@@ -216,7 +236,8 @@ export class Bridge {
       timestamp: m.timestamp,
       text: m.text,
       quoteText: m.replyToMessage?.text,
-      attachments: m.attachments.map(serializeAttachment),
+      attachments,
+      heldFiles,
       tries: 0,
       receivedAt: Date.now(),
       newContact,
@@ -225,7 +246,7 @@ export class Bridge {
     store.flush(); // persist right away so a crash can't lose it
     log.info(
       `Session message from ${shortId(m.from)}${groupId ? " (group)" : ""}` +
-        `${item.attachments.length ? `, ${item.attachments.length} attachment(s)` : ""}`,
+        `${m.attachments.length ? `, ${m.attachments.length} attachment(s)` : ""}${heldFiles ? " (not downloaded, new sender)" : ""}`,
     );
     void this.pumpToSimplex();
   }
@@ -316,6 +337,9 @@ export class Bridge {
     clearTimeout(this.setupRetry);
     try {
       this.userId = await this.simplex.activeUserId();
+      await this.simplex
+        .setHistoryLimit(this.userId, config.keepHistoryDays)
+        .catch((e) => log.warn("Could not set how long history is kept:", errMsg(e)));
       if (!store.state.owner) await this.ensureInvitation();
       void this.pumpToSimplex();
       void this.pumpToSession();
@@ -421,7 +445,7 @@ export class Bridge {
 
     if (!hasFile && text.startsWith("/") && !text.startsWith("//")) {
       log.info(`Command from you: ${text.split(/\s+/)[0].slice(0, 20)}`);
-      return this.onCommand(text, itemId);
+      return this.onCommand(text, itemId, ci.quotedItem);
     }
     log.info(`Message from you in SimpleX${hasFile ? " (with file)" : ""}`);
     if (text.startsWith("//")) text = text.slice(1);
@@ -449,7 +473,6 @@ export class Bridge {
         author: ref.own ? this.mySessionId : ref.sessionId,
         text: quotedText(ref, ci.quotedItem),
       };
-      this.setActive(to);
     }
     if (!to) {
       return this.notify(
@@ -457,6 +480,9 @@ export class Bridge {
         itemId,
       );
     }
+    if (store.state.contacts[to]?.blocked) return this.notify(this.blockedNotice(to), itemId);
+    if (ref) this.setActive(to);
+    this.setKnown(to);
     void this.markRead(to);
 
     if (hasFile) {
@@ -527,7 +553,76 @@ export class Bridge {
 
   // ---------------------------------------------------------------- commands
 
-  private async onCommand(text: string, itemId: number) {
+  private blockedNotice(id: string) {
+    const name = store.state.contacts[id]?.alias;
+    return `Not sent: ${this.label(id)} is blocked. Undo it with /unblock ${name}`;
+  }
+
+  private setKnown(sessionId: string) {
+    if (!store.state.contacts[sessionId]) this.touchContact(sessionId);
+    store.state.contacts[sessionId].known = true;
+    store.save();
+  }
+
+  /** The contact a command is about: named, or the sender of the quoted message. */
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  private commandTarget(name: string | undefined, quotedItem: any): string | undefined {
+    if (name) return this.resolveContact(name);
+    return quotedItem?.itemId !== undefined ? store.state.refs[String(quotedItem.itemId)]?.sessionId : undefined;
+  }
+
+  private block(id: string, itemId: number) {
+    const s = store.state;
+    s.contacts[id].blocked = true;
+    s.contacts[id].known = false;
+    // The first one may be on its way to you right now, so leave it.
+    const busy = this.pumpingSimplex ? s.toSimplex[0] : undefined;
+    for (const i of s.toSimplex) {
+      if (i.from === id && i !== busy) (i.downloaded ?? []).forEach((d) => safeRm(d.path));
+    }
+    s.toSimplex = s.toSimplex.filter((i) => i.from !== id || i === busy);
+    s.held = s.held.filter((h) => h.from !== id);
+    delete s.unread[id];
+    const wasActive = s.active === id;
+    if (wasActive) s.active = undefined;
+    store.flush();
+    log.info(`Blocked ${shortId(id)}`);
+    this.notify(
+      `🚫 ${this.label(id)} is blocked. New messages from them are thrown away and they aren't told.` +
+        `${wasActive ? "\nThey were your current chat, so pick another one with /to <name>." : ""}` +
+        `\nUndo: /unblock ${s.contacts[id].alias}`,
+      itemId,
+    );
+  }
+
+  /** Downloads the files we held back from a new sender. */
+  private fetchHeld(id: string, itemId: number) {
+    const s = store.state;
+    const held = s.held.filter((h) => h.from === id);
+    s.held = s.held.filter((h) => h.from !== id);
+    this.setKnown(id);
+    for (const h of held) {
+      s.toSimplex.push({
+        hash: `files-${h.timestamp}`,
+        from: id,
+        timestamp: h.timestamp,
+        attachments: h.attachments,
+        tries: 0,
+        receivedAt: h.receivedAt,
+      });
+    }
+    store.flush();
+    const n = held.reduce((sum, h) => sum + h.attachments.length, 0);
+    this.notify(
+      (n ? `Downloading ${n} file${n > 1 ? "s" : ""} from ${this.label(id)}.` : `No files waiting from ${this.label(id)}.`) +
+        " Their files will come by themselves from now on.",
+      itemId,
+    );
+    void this.pumpToSimplex();
+  }
+
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  private async onCommand(text: string, itemId: number, quotedItem?: any) {
     const [cmdRaw, ...rest] = text.split(/\s+/);
     const cmd = cmdRaw.toLowerCase();
     switch (cmd) {
@@ -543,7 +638,7 @@ export class Bridge {
       case "/list": {
         const list = Object.entries(store.state.contacts)
           .sort((a, b) => b[1].lastSeen - a[1].lastSeen)
-          .map(([id, c]) => `${id === store.state.active ? "▶" : "•"} ${c.alias}${c.displayName ? ` – ${c.displayName}` : ""} (${shortId(id)})`);
+          .map(([id, c]) => `${c.blocked ? "🚫" : id === store.state.active ? "▶" : "•"} ${c.alias}${c.displayName ? ` – ${c.displayName}` : ""} (${shortId(id)})`);
         return this.notify(list.length ? list.join("\n") : "No Session contacts yet.");
       }
       case "/to": {
@@ -551,12 +646,36 @@ export class Bridge {
         if (!target) return this.notify("Usage: /to <name or Session ID> [message]");
         const id = this.resolveContact(target);
         if (!id) return this.notify(`No contact matches "${target}". See /list, or use a full Session ID.`);
+        if (store.state.contacts[id]?.blocked) return this.notify(this.blockedNotice(id), itemId);
         this.setActive(id);
         void this.markRead(id);
         const body = text.slice(cmdRaw.length).trimStart().slice(target.length).trim();
-        if (body) this.enqueueToSession({ ownerItemId: itemId, to: id, text: body, files: [] });
-        else this.notify(`Current chat: ${this.label(id)}`);
+        if (body) {
+          this.setKnown(id);
+          this.enqueueToSession({ ownerItemId: itemId, to: id, text: body, files: [] });
+        } else this.notify(`Current chat: ${this.label(id)}`);
         return;
+      }
+      case "/block":
+      case "/unblock":
+      case "/files": {
+        const id = this.commandTarget(rest[0], quotedItem);
+        if (!id) {
+          return this.notify(
+            rest[0]
+              ? `No contact matches "${rest[0]}". See /list.`
+              : `Who? Use ${cmd} <name>, or quote one of their messages and send ${cmd}.`,
+          );
+        }
+        // Can be missing when an old message is quoted; a full Session ID always works.
+        if (!store.state.contacts[id]) this.touchContact(id);
+        const c = store.state.contacts[id];
+        if (cmd === "/block") return this.block(id, itemId);
+        if (cmd === "/files") return c.blocked ? this.notify(this.blockedNotice(id), itemId) : this.fetchHeld(id, itemId);
+        if (!c.blocked) return this.notify(`${this.label(id)} isn't blocked.`);
+        c.blocked = false;
+        store.save();
+        return this.notify(`${this.label(id)} can write to you again. What they sent while blocked is gone.`);
       }
       case "/read": {
         if (!config.readReceipts) return this.notify("Read receipts are turned off (READ_RECEIPTS=off).");
@@ -774,6 +893,13 @@ export class Bridge {
     if (item.quoteText) top.push(`> ${oneLine(item.quoteText).slice(0, 120)}`);
     const notes: string[] = [];
     if (!item.text && files.length) notes.push(`📎 ${files.length} attachment${files.length > 1 ? "s" : ""}`);
+    if (item.heldFiles?.length) {
+      notes.push(
+        `📎 Not downloaded, because you haven't answered this person yet:\n` +
+          item.heldFiles.slice(0, 20).map((f) => `   ${f}`).join("\n") +
+          `\nTo get them: /files ${store.state.contacts[item.from]?.alias ?? item.from}`,
+      );
+    }
     if (item.failedAttachments) notes.push(`⚠️ ${item.failedAttachments} attachment(s) could not be downloaded`);
 
     const bodies = item.text ? splitText(item.text, SIMPLEX_MAX_JSON - 1500) : [undefined];
@@ -961,6 +1087,12 @@ function oneLine(s: string) {
 
 function safeName(name: string) {
   return name.replace(/[/\\:\0]/g, "_").replace(/^\.+/, "_").slice(0, 100) || "file";
+}
+
+function describeFile(a: SerializedAttachment): string {
+  const name = oneLine(safeName(a.name || a.contentType || "file")).slice(0, 60);
+  if (!a.size) return name;
+  return `${name} (${a.size < 1e6 ? `${Math.max(1, Math.round(a.size / 1000))} KB` : `${(a.size / 1e6).toFixed(1)} MB`})`;
 }
 
 function safeRm(p: string) {
