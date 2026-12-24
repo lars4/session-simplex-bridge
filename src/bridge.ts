@@ -9,6 +9,8 @@ import {
   type OutboundItem,
   type Ref,
   type SerializedAttachment,
+  type Deletion,
+  type Timer,
 } from "./store.ts";
 import { SimplexClient, SimplexCommandError, type ChatResp } from "./simplex.ts";
 import { DeliveryWatch, waitingItems } from "./delivery.ts";
@@ -43,7 +45,14 @@ type SessionMessage = {
   }[];
   replyToMessage?: { text?: string };
   timestamp: number;
+  getContent?: () => {
+    expirationType?: number | null;
+    expirationTimer?: number | null;
+    dataMessage?: { flags?: number | null; expireTimer?: number | null } | null;
+  };
 };
+
+const TIMER_CHANGED = 2; // DataMessage.Flags.EXPIRATION_TIMER_UPDATE
 
 const HELP = [
   "How to use this chat",
@@ -79,6 +88,7 @@ export class Bridge {
   private pollFailures = 0;
   private mySessionId: string;
   private markingRead = new Set<string>();
+  private deleting = false;
   private delivery = new DeliveryWatch();
   private alive = new SignOfLife(config.aliveFile);
   private waitingForPhone = 0;
@@ -112,6 +122,9 @@ export class Bridge {
     this.simplex.onEvent = (ev) => this.onSimplexEvent(ev);
     this.simplex.onConnected = () => void this.onSimplexConnected();
     this.session.on("message", (m) => this.onSessionMessage(m as unknown as SessionMessage));
+    this.session.on("messageDeleted", (m) =>
+      this.onSessionDeleted(m as unknown as { from: string; sender?: string; timestamp: number }),
+    );
     this.cleanupOldFiles();
     this.simplex.start();
     void this.pollLoop();
@@ -128,6 +141,7 @@ export class Bridge {
     setInterval(() => {
       void this.pumpToSimplex();
       void this.pumpToSession();
+      void this.pumpDeletions();
     }, 10_000);
   }
 
@@ -226,13 +240,33 @@ export class Bridge {
     if (!store.state.active && !groupId && Object.keys(store.state.contacts).length === 1) {
       store.state.active = m.from;
     }
-    if (!groupId) this.trackUnread(m.from, m.timestamp);
+
+    const timer = timerOf(m);
+    const contact = store.state.contacts[m.from];
+    const timerChanged = (m.getContent?.().dataMessage?.flags ?? 0) & TIMER_CHANGED;
+    if (!groupId) {
+      const before = JSON.stringify(contact.timer);
+      contact.timer = timer;
+      store.save();
+      if (timerChanged) {
+        // Only announces the new setting; there is no message in it.
+        if (JSON.stringify(timer) !== before) {
+          this.notify(
+            timer
+              ? `⏳ ${this.label(m.from)} turned on disappearing messages: ${describeTimer(timer)}. This applies here and to your replies.`
+              : `⏳ ${this.label(m.from)} turned off disappearing messages.`,
+          );
+        }
+        return;
+      }
+      this.trackUnread(m.from, m.timestamp);
+    }
 
     let attachments = m.attachments.map(serializeAttachment);
     let heldFiles: string[] | undefined;
     if (attachments.length && !store.state.contacts[m.from].known) {
       heldFiles = attachments.map(describeFile);
-      store.state.held.push({ from: m.from, timestamp: m.timestamp, receivedAt: Date.now(), attachments });
+      store.state.held.push({ from: m.from, timestamp: m.timestamp, receivedAt: Date.now(), timer, attachments });
       // Bounded, so nobody can fill up the state file.
       if (store.state.held.length > 200) store.state.held.splice(0, store.state.held.length - 200);
       attachments = [];
@@ -248,6 +282,7 @@ export class Bridge {
       quoteText: m.replyToMessage?.text,
       attachments,
       heldFiles,
+      timer,
       tries: 0,
       receivedAt: Date.now(),
       newContact,
@@ -259,6 +294,80 @@ export class Bridge {
         `${m.attachments.length ? `, ${m.attachments.length} attachment(s)` : ""}${heldFiles ? " (not downloaded, new sender)" : ""}`,
     );
     void this.pumpToSimplex();
+  }
+
+  // ---------------------------------------------------------------- deleted and disappearing messages
+
+  /** Someone deleted a message for everyone in Session: remove it here as well. */
+  private onSessionDeleted(m: { from: string; sender?: string; timestamp: number }) {
+    // The request names an author, but anyone can write anything there. Only the author
+    // may delete a message, or you yourself from another device.
+    if (!m.sender || (m.sender !== m.from && m.sender !== this.mySessionId)) {
+      return log.warn(`Ignored a request by ${shortId(m.sender ?? "?")} to delete someone else's message`);
+    }
+    if (m.from === this.mySessionId) return; // your own message: SimpleX lets only you delete it
+    const s = store.state;
+    const same = (i: { from: string; timestamp: number }) => i.from === m.from && i.timestamp === m.timestamp;
+    const busy = this.pumpingSimplex ? s.toSimplex[0] : undefined;
+    if (busy && same(busy)) busy.deleted = true; // removed right after it is through
+    for (const i of s.toSimplex) if (same(i) && i !== busy) (i.downloaded ?? []).forEach((d) => safeRm(d.path));
+    s.toSimplex = s.toSimplex.filter((i) => !same(i) || i === busy);
+    s.held = s.held.filter((h) => !same(h));
+    s.unread[m.from] = (s.unread[m.from] ?? []).filter((t) => t !== m.timestamp);
+    if (!s.unread[m.from].length) delete s.unread[m.from];
+    this.queueDeletion(m.from, m.timestamp);
+    log.info(`${shortId(m.from)} deleted a message`);
+  }
+
+  private queueDeletion(from: string, timestamp: number) {
+    const itemIds = Object.entries(store.state.refs)
+      .filter(([, r]) => !r.own && r.sessionId === from && r.timestamp === timestamp)
+      .map(([id]) => Number(id));
+    if (itemIds.length) store.state.toDelete.push({ from, timestamp, itemIds });
+    store.flush();
+    void this.pumpDeletions();
+  }
+
+  private async pumpDeletions() {
+    const owner = store.state.owner;
+    if (this.deleting || !owner || !this.simplex.connected) return;
+    this.deleting = true;
+    try {
+      while (store.state.toDelete.length && this.simplex.connected && !this.stopped) {
+        const d = store.state.toDelete[0];
+        await this.deleteHere(owner.contactId, d);
+        store.state.toDelete.shift();
+        for (const id of d.itemIds) delete store.state.refs[String(id)];
+        store.flush();
+      }
+    } catch (e) {
+      log.warn("Deleting in SimpleX failed, will retry:", errMsg(e));
+    } finally {
+      this.deleting = false;
+    }
+  }
+
+  private async deleteHere(contactId: number, d: Deletion) {
+    try {
+      await this.simplex.deleteItems(contactId, d.itemIds, "broadcast");
+      // That only marks them as deleted in the database here, so remove them for good.
+      await this.simplex.deleteItems(contactId, d.itemIds, "internal").catch((err) => {
+        if (!(err instanceof SimplexCommandError)) throw err;
+      });
+    } catch (e) {
+      if (!(e instanceof SimplexCommandError)) throw e;
+      // SimpleX lets a sender take messages back for 24 hours only. After that the bridge
+      // can remove its own copy, but not yours.
+      await this.simplex.deleteItems(contactId, d.itemIds, "internal").catch((err) => {
+        if (!(err instanceof SimplexCommandError)) throw err;
+      });
+      await this.sendNotice(
+        contactId,
+        `🗑 ${this.label(d.from)} deleted a message in Session that is older than a day ` +
+          `(from ${new Date(d.timestamp).toLocaleString("en-GB", { dateStyle: "medium", timeStyle: "short" })}). ` +
+          `SimpleX doesn't let me remove it here anymore, so please delete it yourself.`,
+      );
+    }
   }
 
   // ---------------------------------------------------------------- read receipts
@@ -351,6 +460,7 @@ export class Bridge {
         .setHistoryLimit(this.userId, config.keepHistoryDays)
         .catch((e) => log.warn("Could not set how long history is kept:", errMsg(e)));
       if (!store.state.owner) await this.ensureInvitation();
+      else await this.allowFullDelete();
       void this.pumpToSimplex();
       void this.pumpToSession();
     } catch (e) {
@@ -360,6 +470,19 @@ export class Bridge {
       }, 60_000);
     } finally {
       this.setupBusy = false;
+    }
+  }
+
+  /** Once per pairing. */
+  private async allowFullDelete() {
+    const owner = store.state.owner;
+    if (!owner || owner.fullDelete) return;
+    try {
+      await this.simplex.allowFullDelete(owner.contactId);
+      owner.fullDelete = true;
+      store.save();
+    } catch (e) {
+      log.warn("Could not allow complete deletion:", errMsg(e));
     }
   }
 
@@ -421,6 +544,7 @@ export class Bridge {
       fs.rmSync(paths.pairingLink, { force: true });
     } catch {}
     log.info("Paired with your SimpleX profile");
+    void this.allowFullDelete();
     this.notify(
       `Paired ✅\n\nThis chat now receives everything sent to this Session ID:\n${this.mySessionId}\n\n${HELP}`,
     );
@@ -617,6 +741,7 @@ export class Bridge {
         from: id,
         timestamp: h.timestamp,
         attachments: h.attachments,
+        timer: h.timer,
         tries: 0,
         receivedAt: h.receivedAt,
       });
@@ -799,6 +924,7 @@ export class Bridge {
     const sentAt = this.uniqueTime();
     store.state.toSession.push({
       ...item,
+      timer: store.state.contacts[item.to]?.timer,
       id: crypto.randomUUID(),
       createdAt: Date.now(),
       sentAt,
@@ -824,6 +950,16 @@ export class Bridge {
     try {
       while (store.state.toSimplex.length && this.simplex.connected && !this.stopped) {
         const item = store.state.toSimplex[0];
+        if (secondsLeft(item) === 0) {
+          (item.downloaded ?? []).forEach((d) => safeRm(d.path));
+          await this.sendNotice(
+            owner.contactId,
+            `⏳ A disappearing message from ${this.label(item.from)} ran out before it could reach you.`,
+          );
+          store.state.toSimplex.shift();
+          store.flush();
+          continue;
+        }
         if (!item.downloaded) {
           const ok = await this.downloadAttachments(item);
           if (!ok) break; // retry later, keep order
@@ -835,6 +971,7 @@ export class Bridge {
         }
         store.state.toSimplex.shift();
         store.flush();
+        if (item.deleted) this.queueDeletion(item.from, item.timestamp);
       }
     } catch (e) {
       log.warn("Forwarding to SimpleX failed, will retry:", errMsg(e));
@@ -916,7 +1053,7 @@ export class Bridge {
     for (let i = item.piecesSent ?? 0; i < bodies.length; i++) {
       const head = i === 0 ? top : [`${item.header} (${i + 1}/${bodies.length})`];
       const lines = [...head, ...(bodies[i] !== undefined ? [bodies[i]!] : []), ...(i === bodies.length - 1 ? notes : [])];
-      const sent = await this.simplex.sendToContact(ownerContactId, { text: lines.join("\n") });
+      const sent = await this.simplex.sendToContact(ownerContactId, { text: lines.join("\n"), ttl: secondsLeft(item) });
       const skipLines = bodies[i] === undefined ? lines.length : head.length;
       if (sent.itemId !== undefined) store.addRef(sent.itemId, { ...base, skipLines });
       item.piecesSent = i + 1;
@@ -924,7 +1061,11 @@ export class Bridge {
     }
     for (let i = item.filesSent ?? 0; i < files.length; i++) {
       item.filesSent = i;
-      const r = await this.simplex.sendToContact(ownerContactId, { text: "", filePath: files[i].path });
+      const r = await this.simplex.sendToContact(ownerContactId, {
+        text: "",
+        filePath: files[i].path,
+        ttl: secondsLeft(item),
+      });
       if (r.itemId !== undefined) store.addRef(r.itemId, { ...base, skipLines: 0 });
       if (r.fileId !== undefined) store.state.sentFiles[String(r.fileId)] = files[i].path;
       item.filesSent = i + 1;
@@ -936,9 +1077,10 @@ export class Bridge {
     const c = store.state.contacts[item.from];
     const who = c?.displayName ? `*${c.displayName}* · ${c.alias}` : `*${c?.alias ?? shortId(item.from)}*`;
     const prefix = item.groupId ? `👥 ${shortId(item.groupId)} – ` : "";
+    const clock = item.timer ? " ⏳" : "";
     const hint =
       item.groupId || item.from === store.state.active ? "" : "  ↩︎ quote to reply";
-    return `${prefix}${who}${item.newContact ? " 🆕" : ""}${hint}`;
+    return `${prefix}${who}${item.newContact ? " 🆕" : ""}${clock}${hint}`;
   }
 
   /** Send queued replies to Session, retrying with backoff while offline. */
@@ -1000,17 +1142,20 @@ export class Bridge {
       const data = await Bun.file(f.path).arrayBuffer();
       files.push(new File([data], f.name, { type: f.contentType }));
     }
-    const { to } = item;
+    const to = item.to;
+    // Your replies disappear for them the way they have set it up (see the Session.js patch).
+    const disappear = item.timer && { disappear: item.timer };
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const parts: any[] =
       item.voice && files[0]
-        ? [{ to, voiceMessage: files[0] }, ...(item.text ? [{ to, text: item.text }] : [])]
+        ? [{ to, voiceMessage: files[0], ...disappear }, ...(item.text ? [{ to, text: item.text, ...disappear }] : [])]
         : [
             {
               to,
               ...(item.text && { text: item.text }),
               ...(files.length && { attachments: files }),
               ...(item.quote && { replyToMessage: item.quote }),
+              ...disappear,
             },
           ];
     item.sentAt ??= this.uniqueTime();
@@ -1073,6 +1218,32 @@ export class Bridge {
 }
 
 // ---------------------------------------------------------------- helpers
+
+/** The disappearing-message timer a message came with. */
+function timerOf(m: SessionMessage): Timer | undefined {
+  const c = m.getContent?.();
+  // Older Session versions put it into the data message, and it counted from reading.
+  const seconds = c?.expirationTimer || c?.dataMessage?.expireTimer || 0;
+  if (!(seconds > 0)) return undefined;
+  return { type: c?.expirationType === 2 ? "deleteAfterSend" : "deleteAfterRead", seconds: Math.floor(seconds) };
+}
+
+/**
+ * How long a message may still be shown. "After sending" keeps running while the message
+ * waits here; "after reading" starts when you open it. 0 = already over.
+ */
+function secondsLeft(item: InboundItem): number | undefined {
+  if (!item.timer) return undefined;
+  if (item.timer.type === "deleteAfterRead") return item.timer.seconds;
+  return Math.max(0, Math.ceil(item.timer.seconds - Math.max(0, Date.now() - item.timestamp) / 1000));
+}
+
+function describeTimer(t: Timer): string {
+  const units: [number, string][] = [[604_800, "week"], [86_400, "day"], [3600, "hour"], [60, "minute"], [1, "second"]];
+  const [size, name] = units.find(([u]) => t.seconds % u === 0 && t.seconds >= u)!;
+  const n = t.seconds / size;
+  return `${n} ${name}${n > 1 ? "s" : ""} after ${t.type === "deleteAfterSend" ? "sending" : "reading"}`;
+}
 
 function cleanName(name: string | undefined, sessionId: string): string | undefined {
   if (!name) return undefined;

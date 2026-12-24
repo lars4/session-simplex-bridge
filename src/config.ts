@@ -36,6 +36,8 @@ export const config = {
   keepHistoryDays: num(process.env.KEEP_HISTORY_DAYS, 30, 0),
   /** Touched every minute while the bridge works, so another program can notice when it doesn't. */
   aliveFile: process.env.ALIVE_FILE?.replace(/^~(?=\/)/, os.homedir()) || undefined,
+  /** macOS: lock the bridge into a sandbox. "off" only if that causes trouble. */
+  sandbox: (process.env.SANDBOX ?? "on").toLowerCase() !== "off",
   /** Where secrets are kept: "keychain" (macOS default) or "file". */
   secretsBackend:
     process.env.BRIDGE_SECRETS ?? (process.platform === "darwin" ? "keychain" : "file"),

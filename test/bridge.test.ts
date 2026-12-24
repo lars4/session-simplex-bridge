@@ -18,6 +18,7 @@ const fakeSimplex: any = {
   connected: true, onEvent: null, onConnected: null,
   start() {}, async activeUserId() { return 1; }, async setHistoryLimit() {},
   async createInvitation() { return { link: "https://smp.example/i#test", connId: 42, agentConnId: "agent42" }; },
+  async allowFullDelete() {},
   async sendToContact(c: number, m: any) { const it = { itemId: nextItem++, fileId: m.filePath ? nextFile++ : undefined }; sent.push({ c, ...m, ...it }); return it; },
   async react(c: number, i: number, e: string) { cmds.push(`react ${i} ${e}`); },
   async receiveFile(id: number) { cmds.push(`freceive ${id}`); },

@@ -1,0 +1,59 @@
+diff --git a/dist/instance/send-message.js b/dist/instance/send-message.js
+index c1cc3f2ddf8834500eee17bc0525d7a6d9f58730..bffa5bd0ebcdccac044138496ade5d264fff3761 100644
+--- a/dist/instance/send-message.js
++++ b/dist/instance/send-message.js
+@@ -8,7 +8,7 @@ import { SnodeNamespaces } from "@session.js/types";
+ import { toRawMessage } from "../messages/signal-message.js";
+ import { MAX_ATTACHMENT_FILESIZE_BYTES } from "@session.js/consts";
+ import { SignalService } from "@session.js/types/signal-bindings";
+-export async function sendMessage({ to, text, attachments, voiceMessage, replyToMessage, }) {
++export async function sendMessage({ to, text, attachments, voiceMessage, replyToMessage, disappear, }) {
+     if (!this.sessionID || !this.keys)
+         throw new SessionRuntimeError({
+             code: SessionRuntimeErrorCode.EmptyUser,
+@@ -103,8 +103,9 @@ export async function sendMessage({ to, text, attachments, voiceMessage, replyTo
+         body: text,
+         profile: this.getMyProfile(),
+         timestamp: timestamp,
+-        expirationType: "unknown",
+-        expireTimer: 0,
++        // session-simplex-bridge: use the contact's timer for disappearing messages
++        expirationType: disappear?.type ?? "unknown",
++        expireTimer: disappear?.seconds ?? 0,
+         identifier: uuid(),
+         attachments: attachmentsPointers,
+         preview: [],
+@@ -113,8 +114,9 @@ export async function sendMessage({ to, text, attachments, voiceMessage, replyTo
+     const syncMessage = new VisibleMessage({
+         body: text,
+         timestamp: timestamp,
+-        expirationType: "unknown",
+-        expireTimer: 0,
++        // session-simplex-bridge: use the contact's timer for disappearing messages
++        expirationType: disappear?.type ?? "unknown",
++        expireTimer: disappear?.seconds ?? 0,
+         identifier: uuid(),
+         attachments: attachmentsPointers,
+         preview: [],
+diff --git a/dist/messages/index.js b/dist/messages/index.js
+index 56850d6a0caf5b342b13fe1000c5a9677a5f7774..46f19e00d12950df43b5c90c5bc832e1f76e3e3f 100644
+--- a/dist/messages/index.js
++++ b/dist/messages/index.js
+@@ -88,7 +88,7 @@ export function parseQuote(quote) {
+         }),
+     };
+ }
+-export function mapUnsendMessage({ content }) {
++export function mapUnsendMessage({ content, envelope }) {
+     let timestamp = content.unsendMessage.timestamp;
+     if (typeof timestamp !== "number") {
+         timestamp = timestamp.toNumber();
+@@ -96,6 +96,8 @@ export function mapUnsendMessage({ content }) {
+     return {
+         timestamp,
+         from: content.unsendMessage.author,
++        // session-simplex-bridge: "from" is only claimed, this is who really sent the request
++        sender: envelope.source,
+     };
+ }
+ export function mapReceiptMessage({ content, envelope }) {

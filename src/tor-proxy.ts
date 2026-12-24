@@ -121,10 +121,10 @@ function requestedCircuit(headerLines: string[]): string | undefined {
   return /^[\w-]{1,100}$/.test(name) ? name : undefined;
 }
 
-/** Starts the proxy on a random localhost port. Returns its http:// URL. */
+/** Starts the proxy on the given or a random localhost port. Returns its http:// URL. */
 export function startTorHttpProxy(
   socks: SocksTarget,
-  opts: { isolation: string; isReady: () => boolean },
+  opts: { isolation: string; isReady: () => boolean; port?: number },
 ): Promise<{ url: string; close: () => void; newCircuit: () => void }> {
   const server = net.createServer((client) => {
     let head = Buffer.alloc(0);
@@ -187,7 +187,7 @@ export function startTorHttpProxy(
 
   return new Promise((resolve, reject) => {
     server.once("error", reject);
-    server.listen(0, "127.0.0.1", () => {
+    server.listen(opts.port ?? 0, "127.0.0.1", () => {
       const addr = server.address() as net.AddressInfo;
       resolve({
         url: `http://127.0.0.1:${addr.port}`,

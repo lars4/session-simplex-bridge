@@ -11,7 +11,15 @@ export type SessionContact = {
   /** You have written to them (or fetched their files), so their files are downloaded by themselves. */
   known?: boolean;
   blocked?: boolean;
+  /** Their setting for disappearing messages, as seen on their last message. */
+  timer?: Timer;
 };
+
+/** Disappearing messages: gone this many seconds after being read, or after being sent. */
+export type Timer = { type: "deleteAfterRead" | "deleteAfterSend"; seconds: number };
+
+/** A message its sender has deleted in Session, waiting to be deleted in SimpleX. */
+export type Deletion = { from: string; timestamp: number; itemIds: number[] };
 
 /** What a forwarded SimpleX message points back to, so quoting it replies to the right person. */
 export type Ref = {
@@ -37,7 +45,7 @@ export type SerializedAttachment = {
 };
 
 /** Files from someone you haven't answered yet. Fetched only when you ask for them. */
-export type HeldFiles = { from: string; timestamp: number; receivedAt: number; attachments: SerializedAttachment[] };
+export type HeldFiles = { from: string; timestamp: number; receivedAt: number; timer?: Timer; attachments: SerializedAttachment[] };
 
 /** A Session message waiting to be forwarded to SimpleX. */
 export type InboundItem = {
@@ -60,6 +68,9 @@ export type InboundItem = {
   header?: string;
   piecesSent?: number;
   filesSent?: number;
+  timer?: Timer;
+  /** Deleted by its sender while it was on its way to you. */
+  deleted?: boolean;
   /** How often SimpleX itself refused this message. */
   refused?: number;
 };
@@ -73,6 +84,7 @@ export type OutboundItem = {
   files: { path: string; name: string; contentType: string }[];
   voice?: boolean;
   quote?: { timestamp: number; author: string; text?: string };
+  timer?: Timer;
   createdAt: number;
   /** Time shown in Session. Stays the same for every retry. */
   sentAt?: number;
@@ -101,7 +113,7 @@ export type State = {
   sessionjs: Record<string, string>;
   /** Name shown to Session contacts (optional). */
   sessionDisplayName?: string;
-  owner?: { contactId: number; pairedAt: number };
+  owner?: { contactId: number; pairedAt: number; fullDelete?: boolean };
   invitation?: { link: string; connId: number; agentConnId: string; createdAt: number };
   contacts: Record<string, SessionContact>;
   active?: string;
@@ -113,6 +125,7 @@ export type State = {
   /** Timestamps of forwarded messages per Session ID that haven't been reported as read yet. */
   unread: Record<string, number[]>;
   held: HeldFiles[];
+  toDelete: Deletion[];
 };
 
 const MAX_REFS = 3000;
@@ -131,6 +144,7 @@ function emptyState(): State {
     sentFiles: {},
     unread: {},
     held: [],
+    toDelete: [],
   };
 }
 

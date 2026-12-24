@@ -20,6 +20,7 @@
   },
   "patchedDependencies": {
     "@session.js/bun-network@1.0.15": "patches/@session.js%2Fbun-network@1.0.15.patch",
+    "@session.js/client@0.0.57": "patches/@session.js%2Fclient@0.0.57.patch",
   },
   "packages": {
     "@noble/ciphers": ["@noble/ciphers@2.4.0", "", {}, "sha512-AnjFn0Jv92laAkvMrghlFZq4qQCIN/4DxFV/eooqtC2YTjB7kBeLMS2T9KJX4Dn+ZVXLOwK0lSgqDtx9gvxtiw=="],

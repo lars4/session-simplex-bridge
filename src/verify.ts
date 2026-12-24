@@ -8,6 +8,7 @@
 import fs from "node:fs";
 import { config, paths } from "./config.ts";
 import { getSecret } from "./secrets.ts";
+import { isSandboxed } from "./sandbox.ts";
 import { Tor } from "./tor.ts";
 import { startTorHttpProxy } from "./tor-proxy.ts";
 
@@ -135,6 +136,7 @@ async function main() {
   }
   ok(`Bridge is running (pid ${bridgeProc.pid})`);
   const kids = descendants(all, bridgeProc.pid);
+  const worker = kids.find((p) => p.command.includes("bridge-main.ts"));
   const simplex = kids.find((p) => p.command.includes("simplex-host.ts"));
   const tor = kids.find((p) => /\/tor\s/.test(p.command + " ") && p.command.includes("--SocksPort"));
 
@@ -147,6 +149,18 @@ async function main() {
     ok("SimpleX is set to use only Tor (it refuses to start otherwise)");
   } else {
     fail("SimpleX is NOT started in Tor-only mode.");
+  }
+  if (!worker) fail("The bridge process is not running.");
+  if (process.platform === "darwin") {
+    if (!config.sandbox) warn("The macOS sandbox is turned off (SANDBOX=off)");
+    else {
+      for (const [name, p] of [["Bridge", worker], ["SimpleX", simplex]] as const) {
+        const locked = p && (await isSandboxed(p.pid));
+        if (locked) ok(`${name} is locked into the macOS sandbox`);
+        else if (locked === undefined) warn(`Couldn't ask macOS whether ${name} is sandboxed`);
+        else fail(`${name} is NOT in the sandbox.`);
+      }
+    }
   }
   const secrets = [getSecret("simplex-db-key"), getSecret("session-mnemonic")].filter((x): x is string => !!x);
   if (all.some((p) => secrets.some((s) => p.command.includes(s)))) fail("A secret key is visible in the process list.");
@@ -161,7 +175,7 @@ async function main() {
   }
 
   // 3. What are they connected to right now?
-  const pids = [bridgeProc.pid, simplex?.pid, tor?.pid].filter((x): x is number => !!x);
+  const pids = [bridgeProc.pid, worker?.pid, simplex?.pid, tor?.pid].filter((x): x is number => !!x);
   let lsofText: string | undefined;
   try {
     const r = Bun.spawnSync(["lsof", "-nP", "-a", "-i", "-p", pids.join(",")], { stdout: "pipe", stderr: "pipe" });
@@ -172,7 +186,8 @@ async function main() {
   if (lsofText !== undefined) {
     const conns = parseLsof(lsofText);
     const of = (p?: number) => conns.filter((c) => c.pid === p);
-    report("Bridge", judge("bridge", of(bridgeProc.pid)));
+    report("Launcher", judge("bridge", of(bridgeProc.pid)));
+    if (worker) report("Bridge", judge("bridge", of(worker.pid)));
     if (simplex) report("SimpleX", judge("simplex", of(simplex.pid)));
     if (tor) report("Tor", judge("tor", of(tor.pid)));
   }

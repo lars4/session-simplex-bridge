@@ -1,6 +1,6 @@
 {
   "name": "session-simplex-bridge",
-  "version": "0.6.1",
+  "version": "0.7.0",
   "private": true,
   "description": "Receive Session messages in SimpleX (e.g. on a hidden profile) and reply from there.",
   "type": "module",
@@ -26,6 +26,7 @@
     "typescript": "^5.6.0"
   },
   "patchedDependencies": {
-    "@session.js/bun-network@1.0.15": "patches/@session.js%2Fbun-network@1.0.15.patch"
+    "@session.js/bun-network@1.0.15": "patches/@session.js%2Fbun-network@1.0.15.patch",
+    "@session.js/client@0.0.57": "patches/@session.js%2Fclient@0.0.57.patch"
   }
 }

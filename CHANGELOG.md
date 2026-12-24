@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.7.0
+
+- **macOS enforces Tor-only:** the bridge and SimpleX run in a macOS sandbox that allows one connection target, the local Tor port. They also can't read your home folder, change their own code or settings, read the Keychain or start programs. The bridge checks this at every start and refuses to run if something isn't blocked. `SANDBOX=off` turns it off.
+- **Deleted messages:** what someone deletes in Session is deleted in SimpleX and on the Mac. Only the real author's request counts. For the text to vanish completely, allow "Delete for everyone" in the bridge chat's preferences.
+- **Disappearing messages:** timers from Session apply in SimpleX and to your replies.
+- `bun run verify` asks macOS whether the bridge and SimpleX are in the sandbox. `/status` shows it, too.
+- A small launcher (`src/main.ts`) now starts Tor and the bridge (`src/bridge-main.ts`) as separate processes.
+
 ## 0.6.1
 
 - **Sign of life:** with `ALIVE_FILE`, the bridge touches a file every minute, so that another program (such as macping) can alert you when the bridge has stopped. Off by default.

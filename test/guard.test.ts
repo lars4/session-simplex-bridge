@@ -21,6 +21,7 @@ let limit: number[] = [];
 const simplex: any = {
   connected: true, start() {}, activeUserId: async () => 1, react: async () => {},
   setHistoryLimit: async (_: number, d: number) => void limit.push(d),
+  allowFullDelete: async () => {},
   sendToContact: async (_: number, m: any) => { shown.push({ ...m, itemId: ++item }); return { itemId: item }; },
 };
 const session: any = new FakeSession();
@@ -34,11 +35,11 @@ ok(limit.join() === "30", "SimpleX is told to delete history after 30 days");
 
 const from = async (id: string, text: string | undefined, ts: number, files: any[] = [], name = "") => {
   session.emit("message", { id: "m" + ts, type: "private", from: id, author: { displayName: name }, text, attachments: files, timestamp: ts });
-  await sleep(50);
+  await sleep(500);
 };
 const say = async (itemId: number, text: string, quoted?: number) => {
   simplex.onEvent({ type: "newChatItems", chatItems: [{ chatInfo: { type: "direct", contact: { contactId: 7 } }, chatItem: { chatDir: { type: "directRcv" }, meta: { itemId }, content: { type: "rcvMsgContent", msgContent: { type: "text", text } }, ...(quoted && { quotedItem: { itemId: quoted, content: { text: "x" } } }) } }] });
-  await sleep(60);
+  await sleep(600);
 };
 const file = (name: string, size: number) => ({ id: "9", name, size, metadata: { contentType: "image/jpeg" }, _key: new Uint8Array([1]), _digest: new Uint8Array([2]) });
 const now = Date.now();

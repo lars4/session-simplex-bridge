@@ -46,7 +46,7 @@ jobs:
 
   # Loads the real SimpleX library, on Intel and Apple Silicon Macs and on Linux.
   simplex:
-    name: SimpleX library (${{ matrix.os }})
+    name: SimpleX library and sandbox (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     strategy:
@@ -61,3 +61,5 @@ jobs:
       - run: bun install --frozen-lockfile
       - run: bun run scripts/fetch-simplex.ts bin/simplex
       - run: bun run check-simplex
+      - name: Tests, now with the library (and the sandbox on macOS)
+        run: bun run test

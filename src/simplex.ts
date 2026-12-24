@@ -237,7 +237,7 @@ export class SimplexClient {
   /** Sends one message to a contact; returns the SimpleX chat item id of the sent message. */
   async sendToContact(
     contactId: number,
-    msg: { text: string; filePath?: string; quotedItemId?: number },
+    msg: { text: string; filePath?: string; quotedItemId?: number; ttl?: number },
   ): Promise<{ itemId?: number; fileId?: number }> {
     const composed = {
       ...(msg.filePath && { fileSource: { filePath: msg.filePath } }),
@@ -245,9 +245,19 @@ export class SimplexClient {
       msgContent: msg.filePath ? { type: "file", text: msg.text } : { type: "text", text: msg.text },
       mentions: {},
     };
-    const r = await this.cmd(`/_send @${contactId} json ${JSON.stringify([composed])}`);
+    const r = await this.cmd(`/_send @${contactId}${msg.ttl ? ` ttl=${msg.ttl}` : ""} json ${JSON.stringify([composed])}`);
     const ci = r.chatItems?.[0]?.chatItem;
     return { itemId: ci?.meta?.itemId, fileId: ci?.file?.fileId };
+  }
+
+  /** Deletes messages the bridge sent: for you too ("broadcast"), or only on this computer. */
+  async deleteItems(contactId: number, itemIds: number[], mode: "broadcast" | "internal") {
+    await this.cmd(`/_delete item @${contactId} ${itemIds.join(",")} ${mode}`);
+  }
+
+  /** Lets the bridge remove messages from your chat completely, if you allow it there as well. */
+  async allowFullDelete(contactId: number) {
+    await this.cmd(`/_set prefs @${contactId} ${JSON.stringify({ fullDelete: { allow: "yes" } })}`);
   }
 
   async react(contactId: number, itemId: number, emoji: string) {

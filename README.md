@@ -18,10 +18,12 @@ People keep writing to your Session ID. Every message shows up in one SimpleX ch
 ## Features
 
 - **🧅 Tor-only, fail-closed:** a bundled Tor, SimpleX over `.onion` relays, every Session request forced through Tor, and seed nodes certificate-pinned. If Tor is down, nothing leaves the machine. [More below](#tor-everything-goes-through-tor).
+- **🔒 Locked in by macOS:** the bridge and SimpleX run in a macOS sandbox. Even a hijacked bridge can only reach Tor and its own folder. [Details](#the-macos-sandbox).
 - **Tells you when something is wrong:** if Session can't be reached for 30 minutes, the bridge says so in your SimpleX chat, and again when it works. [Details](#health-alerts).
 - **Two-way:** text, photos, files and voice messages, in both directions.
 - **Reply by quoting:** quote a forwarded message to answer that person. A ✅ reaction confirms delivery.
 - **Nothing gets lost offline:** Session keeps messages for about 14 days, SimpleX relays hold your replies, and the bridge queues everything on disk. When the Mac comes back, it catches up in order.
+- **Respects deleted and disappearing messages:** what's deleted in Session is deleted in SimpleX, and timers apply there too. [Details](#deleted-and-disappearing-messages).
 - **Runs in the background:** a LaunchAgent starts it at login and restarts it if it crashes. No Terminal window needed.
 - **Locked to you:** pairing uses a one-time SimpleX invitation. Only the profile that used it can control the bridge.
 - **Encrypted at home:** the bridge's data is encrypted, and the keys live in the macOS Keychain. The log never contains message text.
@@ -35,12 +37,13 @@ Early, personal-scale software: one Session account bridged to one SimpleX profi
 |---|---|
 | macOS, Intel (macOS 15) | ✅ Tested, in daily use |
 | Tor-only mode (default) | ✅ Tested on real Tor and verified working: all traffic over Tor, nothing direct |
-| macOS, Apple Silicon | Should work, untested |
+| macOS sandbox | ✅ Tested on GitHub's Intel and Apple Silicon Macs, on every push |
+| macOS, Apple Silicon | Should work, untested in daily use |
 | Linux | Should work (see [Linux](#linux)), untested |
 
 Reports from untested platforms are very welcome. Please open an issue.
 
-The automated tests (`bun run test`) run on every push on Linux and on macOS (Apple Silicon) runners. They test the bridge logic with stand-ins for Session and SimpleX, plus the Tor kill switch. A separate check loads the real SimpleX library on Intel and Apple Silicon Macs and on Linux. They are not a full install on those systems, so the table above stays as it is.
+The automated tests (`bun run test`) run on every push on Linux and on macOS (Apple Silicon) runners. They test the bridge logic with stand-ins for Session and SimpleX, plus the Tor kill switch. A separate check loads the real SimpleX library on Intel and Apple Silicon Macs and on Linux, and on the Macs it tries to break out of the sandbox. They are not a full install on those systems, so the table above stays as it is.
 
 ## Requirements
 
@@ -115,6 +118,18 @@ Are we still on for Friday?
 
 To send a text that starts with `/`, write `//`.
 
+## Deleted and disappearing messages
+
+**Deleted:** when someone deletes a message for everyone in Session, the bridge deletes it from your SimpleX chat and from the Mac, too. Only the person who wrote it (or you, on another device with the same account) can do that.
+
+For the message to vanish completely, allow it once in SimpleX: open the bridge chat, tap its name, then **Contact preferences** → **Delete for everyone** → **yes**. Without that, SimpleX marks the message as deleted and you can still open it.
+
+SimpleX only allows this within 24 hours. After that, the bridge deletes its own copy and tells you that the message was deleted, so that you can remove it on your phone.
+
+**Disappearing:** messages with a timer carry a ⏳ next to the sender's name. In SimpleX they disappear after the same time, counted from when you read them, so one you open late is there longer than in Session. A message whose time ran out before it could reach you isn't forwarded; you get a short notice instead. When someone changes their timer, you're told, and your replies to them use it as well.
+
+This can't undo what has already been seen, saved or shown in a notification.
+
 ## Read receipts
 
 SimpleX has no read receipts, so the bridge can't see that you opened a forwarded message. Instead it tells the sender on Session "read" at the moments that show you saw it:
@@ -168,7 +183,25 @@ What that means in practice:
 | Tor itself | The installer downloads the official [Tor Expert Bundle](https://www.torproject.org/download/tor/) from torproject.org and checks it against a pinned SHA-256. The bridge runs it as a child process with its own data directory, waits for it to finish connecting, and restarts it if it dies. |
 | SimpleX | The official SimpleX library runs in its own process. Before it may connect anywhere, it's set to use only Tor's SOCKS port, preferring `.onion` addresses, and the setting is read back. If that fails, it doesn't start. |
 | Session | Every `fetch()` in the process is forced through a local proxy that only talks to Tor's SOCKS port. Hostnames are resolved by Tor, never locally. This covers library requests that don't set a proxy themselves. |
+| macOS | Enforces the same from outside: the sandbox allows the bridge and SimpleX one connection target, Tor's port on this Mac. |
 | Session seed nodes | Session.js fetches the node list over plain HTTP. The bridge upgrades this to HTTPS on port 4443 with the seeds' pinned certificates, as Session Desktop does, so a Tor exit relay can't serve a fake node list. |
+
+### The macOS sandbox
+
+The bridge's own code already sends everything through Tor. The sandbox makes macOS enforce it, so a bug or a hijacked library can't get around it. The bridge handles messages from strangers, so this is the part worth locking in.
+
+`src/main.ts` is a small launcher. It starts Tor and then the bridge, with SimpleX as its child, inside the sandbox. In there they can't:
+
+- connect to anything except Tor's port, not even look up a hostname,
+- read your home folder or other disks, or write anywhere except their own data folder, log and sign of life,
+- change their own code or settings, or add themselves to autostart,
+- start other programs, read the Keychain, or touch other processes.
+
+At every start the bridge tries some of these things, and refuses to run if one of them works. The launcher and Tor stay outside: the launcher reads the keys from the Keychain, and Tor has to reach the internet. Neither handles messages.
+
+The sandbox uses `sandbox-exec`, which Apple calls deprecated but still ships and uses itself. If a future macOS drops it, the bridge stops with a clear message instead of running without it. `SANDBOX=off ./install.sh` turns it off, `SANDBOX= ./install.sh` turns it on again. It needs Tor on this Mac: if `TOR_SOCKS` points to another computer, macOS can only limit the port, not the address.
+
+On Linux there is no such sandbox. Use the options of systemd there.
 
 ### Verify it yourself
 
@@ -183,6 +216,7 @@ This looks at the real network connections of the bridge, of SimpleX and of Tor,
 - the bridge or SimpleX has any connection to something other than this computer (they may only talk to the local Tor port),
 - anything listens on a port that other computers can reach,
 - SimpleX isn't started in Tor-only mode, or accepts connections of any kind,
+- macOS says that the bridge or SimpleX isn't in the sandbox,
 - a secret key shows up in the process list.
 
 Tor itself is the only process allowed to connect outside, and the addresses it connects to are Tor relays, not Session or SimpleX servers. Finally it asks [check.torproject.org](https://check.torproject.org) through the bridge's Tor and expects "this is Tor" back (`bun run verify --offline` skips that request).
@@ -192,11 +226,11 @@ This is a snapshot of the connections open at that moment. For a continuous chec
 The same check by hand:
 
 ```bash
-for p in $(pgrep -f "src/main.ts") $(pgrep -f "simplex-host.ts"); do lsof -nP -a -p $p -iTCP; done
+for p in $(pgrep -f "bridge-main.ts") $(pgrep -f "simplex-host.ts"); do lsof -nP -a -p $p -iTCP; done
 lsof -nP -a -p $(pgrep -x tor) -iTCP -sTCP:ESTABLISHED
 ```
 
-`/status` in the SimpleX chat also shows the current state, e.g. `Network: Tor ✅ (bundled Tor)`.
+`/status` in the SimpleX chat also shows the current state, e.g. `Network: Tor ✅ (bundled Tor), macOS sandbox 🔒`.
 
 Install-time options:
 
@@ -217,7 +251,8 @@ Read this before relying on the bridge.
   - **`~/Library/Application Support/session-simplex-bridge`** (mode 700): the SimpleX database and the bridge state (contacts, which forwarded message belongs to whom, messages that are still waiting). Both are encrypted. Not encrypted are files on their way through (deleted once they're delivered), `settings.env` and Tor's data. The SimpleX database keeps the last 30 days of the bridge chat. Older messages are deleted on the Mac, not on your phone (`KEEP_HISTORY_DAYS` changes that, `0` keeps everything).
   - **Forwarded files:** deleted once they're uploaded.
 - **No open port.** SimpleX runs as part of the bridge, so other programs and web pages can't connect to it. The only thing the bridge listens on is its local way into Tor, which gives no access to messages.
-- **What this can't stop:** malware running under your user account. It could ask the Keychain for the same keys.
+- **If the bridge is hijacked,** for example by a manipulated message: it could read your bridged messages and write to your contacts, because that's its job. The [sandbox](#the-macos-sandbox) keeps it away from the rest of your Mac and from your IP address.
+- **What this can't stop:** other malware running under your user account. It could ask the Keychain for the same keys.
 - **Logs** contain metadata (shortened Session IDs, counts, errors), never message text.
 - **Your SimpleX profiles stay separate.** The bridge only knows its one chat with you. It can't tell which profile that is, or whether it's hidden.
 - **Back up the recovery phrase.** Show it with
@@ -249,9 +284,11 @@ Re-running `./install.sh` is always safe. It keeps your identity, pairing, data 
 | Symptom | What to do |
 |---|---|
 | `The SimpleX library does NOT work here` | The installer tests the library before it touches the running bridge. Please open an issue with your macOS version and the lines above that message. |
+| Log says `The macOS sandbox doesn't block: …` or `This macOS has no sandbox-exec` | macOS changed something. The bridge stops on purpose. Please open an issue with your macOS version. Until then, `SANDBOX=off ./install.sh` runs it as before 0.7.0, still Tor-only. |
 | Log says `Cannot read … state.enc` | The key in the Keychain doesn't match the data. The bridge doesn't start, so that nothing is overwritten. Restore the Keychain entry `session-simplex-bridge` / `simplex-db-key`, for example from a Time Machine backup. |
 | No answer to `/status`, log ends with `Waiting for Tor to connect…` | The bridge waits for Tor before starting SimpleX. Check the log for `[tor]` warnings. Networks that block Tor need Tor bridges; run your own Tor configured with bridges and point `TOR_SOCKS` at it. |
 | No messages arrive | Send `/status`. Check that the background item is allowed under **System Settings → General → Login Items & Extensions**. |
+| `bun: command not found` | The installer put Bun into `~/.bun/bin`. Add it to your PATH once: `echo 'export PATH="$HOME/.bun/bin:$PATH"' >> ~/.zshrc`, then open a new Terminal window. |
 | Log says `NO_PROXY is set … refuses to start` | You started the bridge by hand from a shell that has `NO_PROXY`. Use `env -u NO_PROXY -u no_proxy bun run start`. The background service is not affected. |
 | `/status` says `Waiting to send to Session: 1` for a long time | The line includes the last error and when the next try is. Replies are retried every 5 s to 2 min, so a wait of more than a few minutes means Session or Tor isn't answering. Check `tail -f ~/Library/Logs/session-simplex-bridge.log` (look for `Sending to Session failed`) and run `bun run verify`. |
 | The bridge chat in SimpleX was deleted | The bridge notices and creates a new pairing link. Run `bun run pair`. |
@@ -298,13 +335,17 @@ On Linux, use `settings.env` or environment variables (these win over the file):
 | `SEND_TIMEOUT_MS` | `180000` | Give up one attempt to send to Session after this long (it is retried) |
 | `KEEP_HISTORY_DAYS` | `30` | Delete the bridge chat's history on this computer after this many days (`0` = never). Quoting a message older than that no longer works. |
 | `ALIVE_FILE` | unset | File the bridge touches every minute, for a program that watches it ([details](#if-the-bridge-itself-stops)) |
+| `SANDBOX` | `on` | `off` = don't lock the bridge into the macOS sandbox ([details](#the-macos-sandbox)) |
 | `HEALTH_ALERT_MINUTES` | `30` | Warn in SimpleX when Session was unreachable this long (`0` = off) |
 
 ## How it works
 
 ```
 src/
-  main.ts        startup: Tor → kill switch → Session → SimpleX → bridge
+  main.ts        launcher: reads the keys, starts Tor, then the bridge in the sandbox
+  bridge-main.ts the bridge process: kill switch → Session → SimpleX → bridge
+  sandbox.ts     the macOS sandbox, and the check that it really blocks
+  ipc.ts         what the launcher and the bridge tell each other
   tor.ts         runs the bundled tor and tracks its connection state
   tor-proxy.ts   local HTTP→SOCKS proxy, fetch() kill switch, seed-node pinning
   seed-certs.ts  pinned certificates of Session's seed nodes
@@ -328,7 +369,8 @@ scripts/
   fetch-tor.ts      downloads and verifies the Tor Expert Bundle
   fetch-simplex.ts  downloads and verifies the SimpleX library
   check-updates.ts  compares the pinned versions with the newest releases
-patches/            longer poll timeout for Session.js (4 s is too short over Tor)
+patches/            Session.js: longer poll timeout (4 s is too short over Tor), real sender of a
+                    deletion, timers for replies
 test/               tests, some with the real Session.js on a fake network (no network needed)
 .github/workflows/  CI on Linux and macOS, and a weekly check for new versions
 ```

@@ -1,15 +1,14 @@
+// The launcher. It reads the keys, runs Tor, and starts the bridge itself (bridge-main.ts)
+// locked into a sandbox. It handles no messages and connects to nothing.
 import fs from "node:fs";
-import { Session, Poller, ready } from "@session.js/client";
-import { BunNetwork } from "@session.js/bun-network";
+import net from "node:net";
+import path from "node:path";
 import { ensureDirs, paths, config, ignoredSettings } from "./config.ts";
-import { log, errMsg, shortId } from "./log.ts";
-import { store, sessionStorage } from "./store.ts";
+import { log } from "./log.ts";
 import { getSecret } from "./secrets.ts";
-import { SimplexClient } from "./simplex.ts";
-import { SessionNetwork, useStableTimestamps } from "./session-net.ts";
-import { Bridge } from "./bridge.ts";
 import { Tor } from "./tor.ts";
-import { startTorHttpProxy, forceFetchThroughProxy, proxyBypassProblem } from "./tor-proxy.ts";
+import { bait, profile, sandboxAvailable, sandboxed } from "./sandbox.ts";
+import type { FromBridge, ToBridge } from "./ipc.ts";
 
 function acquireLock() {
   if (fs.existsSync(paths.lock)) {
@@ -37,6 +36,17 @@ function releaseLock() {
   } catch {}
 }
 
+function freePort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const s = net.createServer();
+    s.once("error", reject);
+    s.listen(0, "127.0.0.1", () => {
+      const { port } = s.address() as net.AddressInfo;
+      s.close(() => resolve(port));
+    });
+  });
+}
+
 ensureDirs();
 acquireLock();
 if (ignoredSettings.length) log.warn("Ignored unknown lines in settings.env:", ignoredSettings.join(", "));
@@ -48,80 +58,91 @@ if (!mnemonic || !dbKey) {
   releaseLock();
   process.exit(0); // exit 0 so launchd doesn't restart in a loop
 }
-try {
-  store.load(dbKey);
-} catch (e) {
-  log.error(errMsg(e));
-  log.error("The bridge doesn't start, so that it can't overwrite this file. Is the Keychain entry still the right one?");
+
+const useSandbox = config.sandbox && process.platform === "darwin";
+if (useSandbox && !sandboxAvailable()) {
+  log.error("This macOS has no sandbox-exec. The bridge doesn't start without it, unless you set SANDBOX=off.");
   releaseLock();
-  process.exit(0); // exit 0 so launchd doesn't restart in a loop
+  process.exit(0);
+}
+if (!useSandbox && process.platform === "darwin") log.warn("The sandbox is turned off (SANDBOX=off).");
+
+let tor: Tor | undefined;
+if (config.tor) {
+  tor = new Tor();
+  tor.start();
+  const progress = setInterval(() => {
+    if (!tor!.ready) log.info(tor!.status());
+  }, 30_000);
+  void tor.whenReady().then(() => clearInterval(progress));
+} else {
+  log.warn("Tor is turned off (BRIDGE_TOR=off): connecting directly, your IP is visible.");
 }
 
-// ---- Network: Tor only, unless explicitly turned off ----
-let tor: Tor | undefined;
-let simplex: SimplexClient | undefined;
-let bridge: Bridge | undefined;
+const proxyPort = await freePort();
+const trap = useSandbox ? await bait() : undefined;
+const command = [process.execPath, "run", path.join(import.meta.dir, "bridge-main.ts")];
+// Only what the bridge needs. Bun would skip Tor for hosts in NO_PROXY, so that stays out too.
+const env: Record<string, string | undefined> = { ...process.env, TMPDIR: paths.simplexTmp, BUN_RUNTIME_TRANSPILER_CACHE_PATH: "0" };
+for (const name of ["NO_PROXY", "no_proxy", "HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "BUN_OPTIONS"]) delete env[name];
 
-let shuttingDown = false;
+const bridge = Bun.spawn(useSandbox ? sandboxed(command, profile({ socks: tor?.socks, proxy: proxyPort })) : command, {
+  cwd: path.join(import.meta.dir, ".."),
+  stdin: "ignore",
+  stdout: "inherit",
+  stderr: "inherit",
+  serialization: "json",
+  env,
+  ipc: (m) => {
+    if ("locked" in (m as FromBridge)) trap?.close();
+    else if ("restartTor" in (m as FromBridge)) void tor?.restart();
+  },
+});
+const send = (m: ToBridge) => {
+  try {
+    bridge.send(m);
+  } catch {}
+};
+send({
+  init: {
+    mnemonic,
+    dbKey,
+    socks: tor?.socks,
+    proxyPort,
+    sandboxed: useSandbox,
+    baitPort: trap ? (trap.address() as net.AddressInfo).port : 0,
+    torReady: tor?.ready ?? true,
+    torStatus: tor?.status() ?? "",
+  },
+});
+let last = "";
+setInterval(() => {
+  if (!tor) return;
+  const status = tor.status();
+  if (status !== last) send({ tor: { ready: tor.ready, status } });
+  last = status;
+}, 250);
+
+let stopping = false;
 async function shutdown(signal: string) {
-  if (shuttingDown) return;
-  shuttingDown = true;
+  if (stopping) return;
+  stopping = true;
   log.info(`Stopping (${signal})`);
-  bridge?.stop();
-  store.flush();
-  await simplex?.stop();
+  send({ stop: true });
+  await Promise.race([bridge.exited, Bun.sleep(11_000)]);
+  if (bridge.exitCode === null) bridge.kill("SIGKILL");
   await tor?.stop();
-  store.flush();
   releaseLock();
   process.exit(0);
 }
 process.on("SIGTERM", () => void shutdown("SIGTERM"));
 process.on("SIGINT", () => void shutdown("SIGINT"));
-process.on("unhandledRejection", (e) => log.error("Unhandled rejection:", errMsg(e)));
-process.on("uncaughtException", (e) => {
-  log.error("Uncaught exception:", errMsg(e));
-  store.flush();
-});
 
-let simplexSocks: string | undefined;
-let newCircuit: (() => void) | undefined;
-if (config.tor) {
-  const problem = proxyBypassProblem();
-  if (problem) {
-    log.error(problem);
-    releaseLock();
-    process.exit(0); // exit 0 so launchd doesn't restart in a loop
-  }
-  const t = new Tor();
-  tor = t;
-  // Kill switch for the Session side: every fetch() in this process goes through
-  // this proxy, which only talks to Tor. Installed before anything touches the network.
-  const proxy = await startTorHttpProxy(t.socks, { isolation: "session-bridge", isReady: () => t.ready });
-  forceFetchThroughProxy(proxy.url);
-  newCircuit = proxy.newCircuit;
-  simplexSocks = `${t.socks.host}:${t.socks.port}`;
-  t.start();
-  log.info("Waiting for Tor to connect…");
-  const progress = setInterval(() => log.info(t.status()), 30_000);
-  await t.whenReady();
-  clearInterval(progress);
-} else {
-  log.warn("Tor is turned off (BRIDGE_TOR=off): connecting directly, your IP is visible.");
+const code = await bridge.exited;
+if (!stopping) {
+  // 0: the bridge doesn't want to be restarted (it said why). Anything else: launchd restarts us.
+  if (code !== 0) log.error(`The bridge stopped unexpectedly (code ${code})`);
+  await tor?.stop();
+  releaseLock();
+  process.exit(code === 0 ? 0 : 1);
 }
-
-await ready;
-const session = new Session({ storage: sessionStorage, network: new SessionNetwork(new BunNetwork()) });
-useStableTimestamps(session);
-session.setMnemonic(mnemonic, store.state.sessionDisplayName);
-const poller = new Poller({ interval: null }); // the bridge drives polling itself
-session.addPoller(poller);
-log.info(`Bridge starting. Session ID ${shortId(session.getSessionID())}`);
-
-simplex = new SimplexClient(dbKey, simplexSocks);
-bridge = new Bridge(simplex, session, poller, {
-  isReady: () => !tor || tor.ready,
-  status: () => (tor ? tor.status() : "direct (Tor turned off)"),
-  newCircuit,
-  restart: async () => tor?.restart(),
-});
-bridge.start();

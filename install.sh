@@ -42,7 +42,7 @@ if [ -f "$PLIST" ] && [ ! -s "$SETTINGS" ]; then
   OLD_SOCKS="$(sed -n 's/.*<key>TOR_SOCKS<\/key><string>\(..*\)<\/string>.*/\1/p' "$PLIST")"
   if [ -n "$OLD_SOCKS" ]; then set_setting TOR_SOCKS "$OLD_SOCKS"; fi
 fi
-for NAME in KEEP_AWAKE TOR_SOCKS READ_RECEIPTS HEALTH_ALERT_MINUTES KEEP_HISTORY_DAYS ALIVE_FILE POLL_INTERVAL_MS SEND_TIMEOUT_MS \
+for NAME in KEEP_AWAKE TOR_SOCKS READ_RECEIPTS HEALTH_ALERT_MINUTES KEEP_HISTORY_DAYS ALIVE_FILE SANDBOX POLL_INTERVAL_MS SEND_TIMEOUT_MS \
   SEND_GIVE_UP_MS SIMPLEX_BOT_NAME TOR_SOCKS_PORT; do
   # Set (even to nothing) means: remember it. NAME= ./install.sh removes a setting.
   if eval "[ -n \"\${$NAME+x}\" ]"; then eval "VALUE=\$$NAME"; set_setting "$NAME" "$VALUE"; fi
