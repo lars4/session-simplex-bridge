@@ -10,12 +10,18 @@ import {
   type Ref,
   type SerializedAttachment,
 } from "./store.ts";
-import { SimplexClient, type ChatResp } from "./simplex.ts";
+import { SimplexClient, SimplexCommandError, type ChatResp } from "./simplex.ts";
+import { DeliveryWatch, waitingItems } from "./delivery.ts";
+import { runSend, type SendContext } from "./send-context.ts";
+import { resetNodes } from "./session-net.ts";
+import { splitText, SIMPLEX_MAX_JSON } from "./split.ts";
 import { Health, pollDelay, sendDelay, formatDuration, type HealthEvent } from "./health.ts";
 
 // Session's file server rejects attachments above 10 MB.
 const SESSION_MAX_FILE = 10 * 1024 * 1024;
 const MAX_DOWNLOAD_TRIES = 5;
+// After SimpleX has refused the same message this often, skip it (and say so).
+const MAX_REFUSED = 3;
 
 // The parts of a Session.js message the bridge uses.
 type SessionMessage = {
@@ -69,6 +75,11 @@ export class Bridge {
   private pollFailures = 0;
   private mySessionId: string;
   private markingRead = new Set<string>();
+  private delivery = new DeliveryWatch();
+  private waitingForPhone = 0;
+  private lastSentAt = 0;
+  /** The previous attempt per queued reply: it may still have succeeded after we gave up on it. */
+  private attempts = new Map<string, { part: number; ctx: SendContext }>();
   private health = new Health({
     alertAfterMs: config.healthAlertMinutes * 60_000,
     remindEveryMs: 6 * 60 * 60_000,
@@ -79,7 +90,12 @@ export class Bridge {
     private simplex: SimplexClient,
     private session: Session,
     private poller: Poller,
-    private network: { isReady: () => boolean; status: () => string; newCircuit?: () => void } = {
+    private network: {
+      isReady: () => boolean;
+      status: () => string;
+      newCircuit?: () => void;
+      restart?: () => Promise<void>;
+    } = {
       isReady: () => true,
       status: () => "direct",
     },
@@ -94,7 +110,10 @@ export class Bridge {
     this.cleanupOldFiles();
     this.simplex.start();
     void this.pollLoop();
-    setInterval(() => this.checkHealth(), 60_000);
+    setInterval(() => {
+      this.checkHealth();
+      void this.checkDelivery();
+    }, 60_000);
     setInterval(() => {
       void this.pumpToSimplex();
       void this.pumpToSession();
@@ -127,6 +146,8 @@ export class Bridge {
         // The first failure is often one slow Session node. If it keeps failing, the
         // Tor circuit may be the problem, so the next requests get a fresh one.
         if (this.pollFailures >= 2) this.network.newCircuit?.();
+        // Session may have moved our account to other nodes: look them up again.
+        resetNodes(this.session, this.pollFailures >= 3);
       }
       await Bun.sleep(pollDelay(this.pollFailures, config.pollIntervalMs));
     }
@@ -154,6 +175,29 @@ export class Bridge {
         `Messages sent to you wait on Session's servers (about 14 days) and arrive once this works again. ` +
         `If it stays like this, check the Mac's internet connection or restart the bridge.`,
     );
+  }
+
+  /**
+   * Runs every minute: finds messages for you that never left the SimpleX program (this
+   * happens when its connection to the relay goes stale) and restarts it.
+   */
+  private async checkDelivery() {
+    const owner = store.state.owner;
+    if (!owner || !this.simplex.connected || !this.network.isReady()) return;
+    try {
+      const waiting = waitingItems(await this.simplex.sentItems(owner.contactId));
+      this.waitingForPhone = waiting.length;
+      const action = this.delivery.tick(waiting);
+      if (!action) return;
+      log.warn(
+        `${waiting.length} message(s) for you are stuck in SimpleX. Restarting ` +
+          (action === "restart-all" ? "Tor and SimpleX" : "SimpleX"),
+      );
+      if (action === "restart-all") await this.network.restart?.();
+      await this.simplex.restart();
+    } catch (e) {
+      log.warn("Could not check SimpleX deliveries:", errMsg(e));
+    }
   }
 
   private onSessionMessage(m: SessionMessage) {
@@ -387,12 +431,24 @@ export class Bridge {
     let quote: OutboundItem["quote"];
     const quotedId = ci.quotedItem?.itemId;
     const ref: Ref | undefined = quotedId !== undefined ? store.state.refs[String(quotedId)] : undefined;
+    if (ci.quotedItem && !ref) {
+      // Never guess here: it could send a private answer to the wrong person.
+      return this.notify(
+        "⚠️ Not sent. I can't tell whose message you quoted (it's too old, or it's one of my own notices). " +
+          "Quote a newer message, or use /to <name> <text>.",
+        itemId,
+      );
+    }
     if (ref) {
       if (ref.groupId) {
         return this.notify("Replying to Session groups isn't supported, only to direct chats.", itemId);
       }
       to = ref.sessionId;
-      quote = { timestamp: ref.timestamp, author: ref.sessionId, text: ref.text };
+      quote = {
+        timestamp: ref.timestamp,
+        author: ref.own ? this.mySessionId : ref.sessionId,
+        text: quotedText(ref, ci.quotedItem),
+      };
       this.setActive(to);
     }
     if (!to) {
@@ -542,6 +598,7 @@ export class Bridge {
             `Last successful Session check: ${poll}${this.lastPollError ? ` (last error: ${this.lastPollError})` : ""}`,
             `Waiting to forward here: ${s.toSimplex.length}`,
             this.queueLine(),
+            ...(this.waitingForPhone ? [`Waiting to reach your phone: ${this.waitingForPhone}`] : []),
             `Current chat: ${s.active ? this.label(s.active) : "none"}`,
           ].join("\n"),
         );
@@ -597,22 +654,37 @@ export class Bridge {
       log.info(`Reply to you not sent (${owner ? "SimpleX not connected" : "not paired"})`);
       return;
     }
-    this.simplex
-      .sendToContact(owner.contactId, { text, quotedItemId })
-      .then(() => log.info("Reply sent to you in SimpleX"))
+    this.sendNotice(owner.contactId, text, quotedItemId)
+      .then(() => log.info("Reply to you queued in SimpleX"))
       .catch((e) => log.warn("Could not send notice:", errMsg(e)));
   }
 
+  private async sendNotice(contactId: number, text: string, quotedItemId?: number) {
+    for (const piece of splitText(text)) {
+      await this.simplex.sendToContact(contactId, { text: piece, quotedItemId });
+      quotedItemId = undefined;
+    }
+  }
+
   private enqueueToSession(item: Omit<OutboundItem, "id" | "createdAt" | "tries" | "nextAt">) {
+    const sentAt = this.uniqueTime();
     store.state.toSession.push({
       ...item,
       id: crypto.randomUUID(),
       createdAt: Date.now(),
+      sentAt,
       tries: 0,
       nextAt: 0,
     });
+    store.addRef(item.ownerItemId, { sessionId: item.to, timestamp: sentAt, own: true });
     store.flush();
     void this.pumpToSession();
+  }
+
+  /** Session identifies messages by sender and time, so no two may share one (2 = parts per reply). */
+  private uniqueTime() {
+    this.lastSentAt = Math.max(Date.now(), this.lastSentAt + 2);
+    return this.lastSentAt;
   }
 
   /** Forward queued Session messages to your SimpleX profile, oldest first. */
@@ -627,7 +699,11 @@ export class Bridge {
           const ok = await this.downloadAttachments(item);
           if (!ok) break; // retry later, keep order
         }
-        await this.forward(owner.contactId, item);
+        try {
+          await this.forward(owner.contactId, item);
+        } catch (e) {
+          if (!(await this.skipRefused(owner.contactId, item, e))) throw e;
+        }
         store.state.toSimplex.shift();
         store.flush();
       }
@@ -638,7 +714,29 @@ export class Bridge {
     }
   }
 
+  /**
+   * One message that SimpleX refuses must not hold up all the others. Returns true when it
+   * was given up on. That only happens if SimpleX accepts the notice about it, which shows
+   * that the message is the problem and not the connection to you.
+   */
+  private async skipRefused(contactId: number, item: InboundItem, e: unknown): Promise<boolean> {
+    if (!(e instanceof SimplexCommandError)) return false;
+    item.refused = (item.refused ?? 0) + 1;
+    store.save();
+    if (item.refused < MAX_REFUSED) return false;
+    const what = item.filesSent !== undefined ? "An attachment" : "A message";
+    await this.sendNotice(
+      contactId,
+      `⚠️ ${what} from ${this.label(item.from)} couldn't be shown here (${errMsg(e)}). Ask them to send it again, or read it in the Session app.`,
+    );
+    log.warn("Skipped a message that SimpleX refuses:", errMsg(e));
+    (item.downloaded ?? []).slice(item.filesSent ?? 0).forEach((f) => safeRm(f.path));
+    return true;
+  }
+
   private async downloadAttachments(item: InboundItem): Promise<boolean> {
+    // Being offline says nothing about the attachment, so it doesn't count as a try.
+    if (item.attachments.length && !this.network.isReady()) return false;
     const downloaded: { path: string; name: string }[] = [];
     let failed = 0;
     for (const att of item.attachments) {
@@ -668,28 +766,34 @@ export class Bridge {
   }
 
   private async forward(ownerContactId: number, item: InboundItem) {
-    const ref: Ref = {
-      sessionId: item.from,
-      groupId: item.groupId,
-      timestamp: item.timestamp,
-      text: item.text?.slice(0, 200),
-    };
-    const lines = [this.header(item)];
-    if (item.quoteText) lines.push(`> ${oneLine(item.quoteText).slice(0, 120)}`);
-    if (item.text) lines.push(item.text);
+    const base = { sessionId: item.from, groupId: item.groupId, timestamp: item.timestamp };
     const files = item.downloaded ?? [];
-    if (!item.text && files.length) lines.push(`📎 ${files.length} attachment${files.length > 1 ? "s" : ""}`);
-    if (item.failedAttachments) lines.push(`⚠️ ${item.failedAttachments} attachment(s) could not be downloaded`);
+    // Fixed on the first try, so that retries split the text the same way.
+    item.header ??= this.header(item);
+    const top = [item.header];
+    if (item.quoteText) top.push(`> ${oneLine(item.quoteText).slice(0, 120)}`);
+    const notes: string[] = [];
+    if (!item.text && files.length) notes.push(`📎 ${files.length} attachment${files.length > 1 ? "s" : ""}`);
+    if (item.failedAttachments) notes.push(`⚠️ ${item.failedAttachments} attachment(s) could not be downloaded`);
 
-    const sent = await this.simplex.sendToContact(ownerContactId, { text: lines.join("\n") });
-    if (sent.itemId !== undefined) store.addRef(sent.itemId, ref);
-
-    for (const f of files) {
-      const r = await this.simplex.sendToContact(ownerContactId, { text: "", filePath: f.path });
-      if (r.itemId !== undefined) store.addRef(r.itemId, ref);
-      if (r.fileId !== undefined) store.state.sentFiles[String(r.fileId)] = f.path;
+    const bodies = item.text ? splitText(item.text, SIMPLEX_MAX_JSON - 1500) : [undefined];
+    for (let i = item.piecesSent ?? 0; i < bodies.length; i++) {
+      const head = i === 0 ? top : [`${item.header} (${i + 1}/${bodies.length})`];
+      const lines = [...head, ...(bodies[i] !== undefined ? [bodies[i]!] : []), ...(i === bodies.length - 1 ? notes : [])];
+      const sent = await this.simplex.sendToContact(ownerContactId, { text: lines.join("\n") });
+      const skipLines = bodies[i] === undefined ? lines.length : head.length;
+      if (sent.itemId !== undefined) store.addRef(sent.itemId, { ...base, skipLines });
+      item.piecesSent = i + 1;
+      store.flush();
     }
-    store.save();
+    for (let i = item.filesSent ?? 0; i < files.length; i++) {
+      item.filesSent = i;
+      const r = await this.simplex.sendToContact(ownerContactId, { text: "", filePath: files[i].path });
+      if (r.itemId !== undefined) store.addRef(r.itemId, { ...base, skipLines: 0 });
+      if (r.fileId !== undefined) store.state.sentFiles[String(r.fileId)] = files[i].path;
+      item.filesSent = i + 1;
+      store.flush();
+    }
   }
 
   private header(item: InboundItem) {
@@ -707,12 +811,17 @@ export class Bridge {
     this.pumpingSession = true;
     try {
       const now = Date.now();
+      // A reply waits for earlier ones to the same person, so they arrive in order.
+      const held = new Set<string>();
       for (const item of [...store.state.toSession]) {
         if (this.stopped) break;
-        if (item.nextAt > now) continue;
+        if (held.has(item.to)) continue;
+        if (item.nextAt > now) {
+          held.add(item.to);
+          continue;
+        }
         try {
-          // A stalled request over Tor must not block the queue forever.
-          await withTimeout(this.sendToSession(item), config.sendTimeoutMs, "sending to Session timed out");
+          await this.sendToSession(item);
           this.removeOutbound(item);
           item.files.forEach((f) => safeRm(f.path));
           this.touchContact(item.to);
@@ -731,11 +840,15 @@ export class Bridge {
             item.files.forEach((f) => safeRm(f.path));
             this.notify(`⚠️ Not delivered to ${this.label(item.to)}: ${msg}`, item.ownerItemId);
           } else {
+            held.add(item.to);
             const wait = sendDelay(item.tries);
             item.nextAt = Date.now() + wait;
             log.warn(`Sending to Session failed (try ${item.tries}), retrying in ${Math.round(wait / 1000)}s: ${msg}`);
-            // Repeated failures: use a fresh Tor circuit for the next attempt.
-            if (item.tries >= 2) this.network.newCircuit?.();
+            // Repeated failures: fresh Tor circuit and a fresh list of Session nodes.
+            if (item.tries >= 2) {
+              this.network.newCircuit?.();
+              resetNodes(this.session, true);
+            }
           }
           store.save();
         }
@@ -751,20 +864,48 @@ export class Bridge {
       const data = await Bun.file(f.path).arrayBuffer();
       files.push(new File([data], f.name, { type: f.contentType }));
     }
-    if (item.voice && files[0]) {
-      await this.session.sendMessage({ to: item.to, voiceMessage: files[0] });
-      if (item.text) await this.session.sendMessage({ to: item.to, text: item.text });
-      return;
+    const { to } = item;
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const parts: any[] =
+      item.voice && files[0]
+        ? [{ to, voiceMessage: files[0] }, ...(item.text ? [{ to, text: item.text }] : [])]
+        : [
+            {
+              to,
+              ...(item.text && { text: item.text }),
+              ...(files.length && { attachments: files }),
+              ...(item.quote && { replyToMessage: item.quote }),
+            },
+          ];
+    item.sentAt ??= this.uniqueTime();
+    for (let part = item.partsDone ?? 0; part < parts.length; part++) {
+      // Did the last attempt get through after all, after we had stopped waiting for it?
+      const previous = this.attempts.get(item.id);
+      if (!(previous?.part === part && previous.ctx.stored)) {
+        await this.sendPart(item.id, part, item.sentAt + part, parts[part]);
+      }
+      item.partsDone = part + 1;
+      store.flush();
     }
-    await this.session.sendMessage({
-      to: item.to,
-      ...(item.text && { text: item.text }),
-      ...(files.length && { attachments: files }),
-      ...(item.quote && { replyToMessage: item.quote }),
-    });
+  }
+
+  /** One attempt. Counts as sent as soon as the contact's copy is stored, whatever happens after. */
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  private async sendPart(itemId: string, part: number, timestamp: number, args: any) {
+    const stop = new AbortController();
+    const ctx: SendContext = { to: args.to, timestamp, signal: stop.signal, stored: false };
+    this.attempts.set(itemId, { part, ctx });
+    try {
+      const sending = runSend(ctx, () => this.session.sendMessage(args));
+      await withTimeout(sending, config.sendTimeoutMs, "sending to Session timed out");
+    } catch (e) {
+      stop.abort();
+      if (!ctx.stored) throw e;
+    }
   }
 
   private removeOutbound(item: OutboundItem) {
+    this.attempts.delete(item.id);
     store.state.toSession = store.state.toSession.filter((i) => i.id !== item.id);
     store.flush();
   }
@@ -803,6 +944,15 @@ function cleanName(name: string | undefined, sessionId: string): string | undefi
   // Session.js fills in "(05ab...cd12)" when the sender has no display name.
   if (!n || n === `(${sessionId.slice(0, 4)}...${sessionId.slice(-4)})`) return undefined;
   return n;
+}
+
+/** The quoted text, taken from the quote itself and without the lines the bridge added on top. */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function quotedText(ref: Ref, quotedItem: any): string | undefined {
+  const lines = String(quotedItem?.content?.text ?? "").split("\n");
+  // References saved before 0.4.0 don't know the line count: drop the name, and a quote below it.
+  const skip = ref.own ? 0 : (ref.skipLines ?? (lines[1]?.startsWith("> ") ? 2 : 1));
+  return lines.slice(skip).join("\n").slice(0, 200) || undefined;
 }
 
 function oneLine(s: string) {

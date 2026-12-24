@@ -1,6 +1,7 @@
 import os from "node:os";
 import path from "node:path";
 import fs from "node:fs";
+import { loadSettings, num } from "./settings.ts";
 
 /** Project root (one level above src/). */
 export const ROOT = path.resolve(import.meta.dir, "..");
@@ -10,25 +11,29 @@ const defaultDataDir =
     ? path.join(os.homedir(), "Library", "Application Support", "session-simplex-bridge")
     : path.join(os.homedir(), ".local", "share", "session-simplex-bridge");
 
+const dataDir = process.env.BRIDGE_DATA_DIR ?? defaultDataDir;
+/** Lines in settings.env that aren't settings (reported at startup). */
+export const ignoredSettings = loadSettings(path.join(dataDir, "settings.env"));
+
 export const config = {
   /** All state lives here: bridge state, SimpleX database, temporary files. */
-  dataDir: process.env.BRIDGE_DATA_DIR ?? defaultDataDir,
+  dataDir,
   /** Path to the simplex-chat CLI binary (install.sh downloads it into ./bin). */
   simplexBin: process.env.SIMPLEX_BIN ?? path.join(ROOT, "bin", "simplex-chat"),
   /** Local WebSocket port of the SimpleX CLI. Bound to localhost only. */
-  simplexPort: Number(process.env.SIMPLEX_PORT ?? 5225),
+  simplexPort: num(process.env.SIMPLEX_PORT, 5225),
   /** Display name of the bridge in your SimpleX contact list (only you see it). */
   simplexBotName: process.env.SIMPLEX_BOT_NAME ?? "Session",
   /** How often to poll Session for new messages (ms). */
-  pollIntervalMs: Number(process.env.POLL_INTERVAL_MS ?? 5000),
+  pollIntervalMs: num(process.env.POLL_INTERVAL_MS, 5000),
   /** Keep retrying a failed delivery to Session for this long before giving up (ms). */
-  sendGiveUpMs: Number(process.env.SEND_GIVE_UP_MS ?? 24 * 60 * 60 * 1000),
+  sendGiveUpMs: num(process.env.SEND_GIVE_UP_MS, 24 * 60 * 60 * 1000),
   /** Give up on one attempt to send to Session after this long (ms); it is retried afterwards. */
-  sendTimeoutMs: Number(process.env.SEND_TIMEOUT_MS ?? 3 * 60 * 1000),
+  sendTimeoutMs: num(process.env.SEND_TIMEOUT_MS, 3 * 60 * 1000),
   /** Tell the sender in Session that you read their messages when you answer them (or send /read). */
   readReceipts: (process.env.READ_RECEIPTS ?? "on").toLowerCase() !== "off",
   /** Tell you in SimpleX when Session has been unreachable this long (minutes). 0 turns it off. */
-  healthAlertMinutes: Number(process.env.HEALTH_ALERT_MINUTES ?? 30),
+  healthAlertMinutes: num(process.env.HEALTH_ALERT_MINUTES, 30, 0),
   /** Where secrets are kept: "keychain" (macOS default) or "file". */
   secretsBackend:
     process.env.BRIDGE_SECRETS ?? (process.platform === "darwin" ? "keychain" : "file"),
@@ -39,7 +44,7 @@ export const config = {
   /** Bundled tor binary (install.sh puts the Tor Expert Bundle into ./bin/tor). */
   torBin: process.env.TOR_BIN ?? path.join(ROOT, "bin", "tor", "tor", "tor"),
   /** SOCKS port of the bundled Tor (localhost only). */
-  torSocksPort: Number(process.env.TOR_SOCKS_PORT ?? 9250),
+  torSocksPort: num(process.env.TOR_SOCKS_PORT, 9250),
 };
 
 export const paths = {

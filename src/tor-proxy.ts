@@ -1,6 +1,7 @@
 import net from "node:net";
 import { log, errMsg } from "./log.ts";
 import { SEED_CERTS } from "./seed-certs.ts";
+import { currentSend } from "./send-context.ts";
 
 // A tiny HTTP proxy on 127.0.0.1 that sends every request into Tor's SOCKS5 port.
 // Bun's fetch can only use HTTP proxies, and Tor only offers SOCKS for this, so
@@ -221,7 +222,10 @@ export function forceFetchThroughProxy(
     // polling or sending. Small RPC calls get a short limit, file transfers a long one.
     const limit = /\/(storage_rpc|json_rpc)\b/.test(url) ? timeouts.rpcMs : timeouts.otherMs;
     const timeout = AbortSignal.timeout(limit);
-    const signal = base.signal ? AbortSignal.any([base.signal, timeout]) : timeout;
+    // When the bridge gives up on sending a message, its requests stop too.
+    const send = currentSend();
+    const signals = [timeout, base.signal, send && !send.stored ? send.signal : undefined];
+    const signal = AbortSignal.any(signals.filter((s): s is AbortSignal => !!s));
     return realFetch(upgraded?.url ?? input, { ...base, signal, proxy: proxyUrl } as RequestInit);
   }) as typeof fetch;
   Object.assign(guarded, realFetch);

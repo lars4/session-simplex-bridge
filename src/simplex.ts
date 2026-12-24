@@ -66,6 +66,24 @@ export class SimplexClient {
     }
   }
 
+  /** Restarts the CLI. It sends everything that is still waiting once it is back. */
+  async restart() {
+    const proc = this.proc;
+    if (this.stopped || !proc || proc.exitCode !== null) return;
+    this.restartDelay = 2000;
+    proc.kill("SIGTERM"); // the exit handler starts a new one
+    await Promise.race([proc.exited, Bun.sleep(10_000)]);
+    if (proc.exitCode === null) proc.kill("SIGKILL");
+  }
+
+  /** Delivery status of the newest messages sent to a contact. */
+  async sentItems(contactId: number, count = 100): Promise<{ id: number; status: string }[]> {
+    const r = await this.cmd(`/_get chat @${contactId} count=${count}`);
+    return (r.chat?.chatItems ?? [])
+      .filter((i: any) => i.chatDir?.type === "directSnd" && i.content?.type === "sndMsgContent")
+      .map((i: any) => ({ id: i.meta.itemId, status: i.meta.itemStatus?.type ?? "" }));
+  }
+
   private spawn() {
     if (this.stopped) return;
     if (!fs.existsSync(config.simplexBin)) {

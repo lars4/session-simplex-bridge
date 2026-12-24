@@ -1,4 +1,4 @@
-// Stand-ins for Session.js and the SimpleX CLI, so the tests need neither network nor installs.
+// Stand-ins for Session.js and the SimpleX CLI.
 
 export class FakePoller {
   failing = false;

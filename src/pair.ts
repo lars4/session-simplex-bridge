@@ -22,6 +22,8 @@ if (process.argv.includes("--reset")) {
     console.error("Stop the running bridge first, then run this again.");
     process.exit(1);
   }
+  // The old bridge saves its state while stopping, so wait for it before changing anything.
+  for (let i = 0; i < 30 && managed && fs.existsSync(paths.lock); i++) await Bun.sleep(1000);
   store.load();
   store.state.owner = undefined;
   store.state.invitation = undefined;
@@ -30,7 +32,16 @@ if (process.argv.includes("--reset")) {
   console.log("Pairing reset. In SimpleX you can delete the old bridge chat.");
   if (managed) {
     const plist = `${process.env.HOME}/Library/LaunchAgents/${LABEL}.plist`;
-    launchctl("bootstrap", `gui/${uid}`, plist);
+    // Retry: this fails until the old bridge has completely stopped.
+    let started = false;
+    for (let i = 0; i < 30 && !started; i++) {
+      started = launchctl("bootstrap", `gui/${uid}`, plist);
+      if (!started) await Bun.sleep(2000);
+    }
+    if (!started) {
+      console.error("Could not restart the bridge. Run ./install.sh to start it again.");
+      process.exit(1);
+    }
     console.log("Bridge restarted. Waiting for the new link…");
   } else {
     console.log("Start the bridge (bun run start), then run: bun run pair");

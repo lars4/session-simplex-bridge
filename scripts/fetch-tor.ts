@@ -9,14 +9,20 @@ import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
 
-const VERSION = "15.0.25";
+const VERSION = "16.0.4";
 const SHA256: Record<string, string> = {
-  "macos-x86_64": "e1ae4d4a734d28bb590839188511deb3cebc26fcbce9df66d01b2c452060fe95",
-  "macos-aarch64": "a3febb6179152b0b4f56a0f5cc57bf5cc8ecef7db35e7c3e9d5a044c8158c26c",
-  "linux-x86_64": "19cf18726eecb362e0f21d27afa9ea9efe5da928bfdfbb1ceb5fe54519e87f4a",
+  "macos-x86_64": "ef8d2b4e251b4649816caccac4b1006c0b44aa1d61ee7f08f3e10bb7724a6fd0",
+  "macos-aarch64": "cad68d130daeaa24a10a6dd3c42174f5c20cbc0a91e84a9e0a88422fafebf0c8",
+  "linux-x86_64": "a5ac5838df392c793e98170ff86b4de01d85e9ac11a6471e5c8b6b60c83fc6c7",
 };
 
 const dest = path.resolve(process.argv[2] ?? "bin/tor");
+
+// Already the pinned version? Then there is nothing to do (UPDATE_TOR=1 forces a download).
+try {
+  const have = fs.readFileSync(path.join(dest, "VERSION"), "utf8").trim();
+  if (have === VERSION && process.env.UPDATE_TOR !== "1") process.exit(0);
+} catch {}
 
 function fail(msg: string): never {
   console.error(`    ${msg}`);

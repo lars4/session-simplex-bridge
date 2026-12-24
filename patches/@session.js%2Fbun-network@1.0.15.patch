@@ -1,0 +1,13 @@
+diff --git a/dist/routes/poll.js b/dist/routes/poll.js
+index 9047c24d3cbc1038cc4a5af7494da6165c36a1ec..fd2c710d4814e418ebed5a41f6d3287a4a4b8f30 100644
+--- a/dist/routes/poll.js
++++ b/dist/routes/poll.js
+@@ -41,7 +41,7 @@ export async function pollSnode({ swarm, namespaces, }) {
+ }
+ export const ERROR_CODE_NO_CONNECT = "ENETUNREACH: No network connection.";
+ export async function retrieveNextMessages(targetNode, retrieveRequestsParams, namespaces) {
+-    const timeOutMs = 4 * 1000;
++    const timeOutMs = 15 * 1000; // session-simplex-bridge: 4s is too short over Tor
+     const timeoutPromise = async () => new Promise((resolve) => setTimeout(resolve, timeOutMs));
+     const fetchPromise = async () => doSnodeBatchRequest.call(this, retrieveRequestsParams, targetNode, timeOutMs);
+     const results = await Promise.race([timeoutPromise(), fetchPromise()]);

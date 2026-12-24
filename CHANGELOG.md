@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.4.0
+
+Fixes from an audit. Each one has a test.
+
+**Messages**
+- Contacts no longer get the same reply several times. Session.js also reports failure when only the copy for your own account fails, and the bridge then sent everything again. An attempt that ran into the time limit could also still arrive next to its retry.
+- A quote the bridge can't place is no longer sent to the current chat. You get a warning and nothing is sent. Quoting your own message now goes to the same person as before.
+- Polling recovers when Session moves the account to other nodes (before: only after a restart). One poll may take 15 instead of 4 seconds, which suits Tor better.
+- A message SimpleX refuses no longer blocks all later ones. Long messages are split.
+- Messages for you that are stuck in the SimpleX program are noticed after 5 minutes, and SimpleX (then Tor) is restarted.
+- Replies to one person stay in order. A retry no longer repeats parts that already arrived (voice message plus text, several attachments).
+- Being offline no longer uses up the download tries for an attachment.
+
+**Security and privacy**
+- The text of forwarded messages is no longer kept in `state.json`. Old entries are removed at the first start.
+- Tor Expert Bundle 16.0.4. `install.sh` now updates Tor when a newer version is pinned.
+- The SimpleX CLI download is pinned to a version (7.1.7) and checked with SHA-256.
+- Session.js is pinned to the exact version the bridge was tested with.
+
+**Settings**
+- Options given to `install.sh` are remembered in `settings.env` and now reach the background service. Before, `READ_RECEIPTS`, `HEALTH_ALERT_MINUTES` and others had no effect there, and running the installer again dropped `KEEP_AWAKE`.
+- `install.sh` waits until the old bridge has stopped before it starts the new one (before: `Bootstrap failed: 5: Input/output error`).
+
+**README:** corrected (Session groups aren't supported), and it now describes the limits of the local SimpleX port and database passphrase.
+
 ## 0.3.1
 
 - **Replies to Session no longer get stuck:** one attempt is cut off after 3 minutes (a stalled request over Tor used to block the whole reply queue), every request has a time limit, retries are quick (5 s, 10 s, 20 s … then every 2 minutes instead of up to 10 minutes) and use a fresh Tor circuit from the second failure on. The reason for every failed attempt is logged.

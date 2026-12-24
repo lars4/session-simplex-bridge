@@ -14,7 +14,10 @@ export type Ref = {
   sessionId: string;
   groupId?: string;
   timestamp: number;
-  text?: string;
+  /** Set when this is a message you wrote (quoting it writes to the same person again). */
+  own?: boolean;
+  /** Lines the bridge put above the text (name, quote). The text itself is not stored. */
+  skipLines?: number;
 };
 
 export type SerializedAttachment = {
@@ -44,6 +47,12 @@ export type InboundItem = {
   tries: number;
   receivedAt: number;
   newContact?: boolean;
+  /** Progress, so a retry doesn't repeat parts that already went through. */
+  header?: string;
+  piecesSent?: number;
+  filesSent?: number;
+  /** How often SimpleX itself refused this message. */
+  refused?: number;
 };
 
 /** A reply from SimpleX waiting to be sent to Session. */
@@ -56,6 +65,10 @@ export type OutboundItem = {
   voice?: boolean;
   quote?: { timestamp: number; author: string; text?: string };
   createdAt: number;
+  /** Time shown in Session. Stays the same for every retry. */
+  sentAt?: number;
+  /** Parts already delivered (a voice message with text is sent as two). */
+  partsDone?: number;
   tries: number;
   nextAt: number;
   /** Why the last attempt failed (shown by /status). */
@@ -123,6 +136,19 @@ class Store {
       }
     }
     this.pruneSeenHashes();
+    this.dropOldTexts();
+  }
+
+  /** Versions before 0.4.0 kept the start of every forwarded message here, unencrypted. */
+  private dropOldTexts() {
+    let found = false;
+    for (const ref of Object.values(this.state.refs) as (Ref & { text?: string })[]) {
+      if ("text" in ref) {
+        delete ref.text;
+        found = true;
+      }
+    }
+    if (found) this.flush();
   }
 
   /** Schedule a write. Writes are debounced and atomic (tmp file + rename). */

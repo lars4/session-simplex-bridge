@@ -5,7 +5,7 @@
 #   ./install.sh                  normal install
 #   KEEP_AWAKE=1 ./install.sh     also keep the Mac from sleeping while on power,
 #                                 so messages are forwarded overnight
-#   UPDATE_SIMPLEX=1 ./install.sh download the newest simplex-chat CLI again
+#   UPDATE_SIMPLEX=1 ./install.sh download the simplex-chat version pinned in this release
 #
 # Network: by default ALL traffic goes through Tor (a bundled tor is downloaded).
 #   TOR_SOCKS=127.0.0.1:9050 ./install.sh   use a Tor you already run instead
@@ -17,14 +17,40 @@ DIR="$(pwd)"
 LABEL="local.session-simplex-bridge"
 PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
 LOG="$HOME/Library/Logs/session-simplex-bridge.log"
-KEEP_AWAKE="${KEEP_AWAKE:-0}"
 BRIDGE_TOR="${BRIDGE_TOR:-on}"
-TOR_SOCKS="${TOR_SOCKS:-}"
+DATA="$HOME/Library/Application Support/session-simplex-bridge"
+SETTINGS="$DATA/settings.env"
 
 if [ "$(uname)" != "Darwin" ]; then
   echo "This installer is for macOS. On Linux see README.md (\"Running on a Linux server\")."
   exit 1
 fi
+
+echo "==> Settings"
+# Options given to this script are remembered in settings.env, so running it again without
+# them keeps them. BRIDGE_TOR=off is the exception: it has to be given every time.
+mkdir -p "$DATA" && chmod 700 "$DATA"
+touch "$SETTINGS" && chmod 600 "$SETTINGS"
+get_setting() { sed -n "s/^$1=//p" "$SETTINGS" | tail -1; }
+set_setting() {
+  grep -v "^$1=" "$SETTINGS" > "$SETTINGS.tmp" || true
+  if [ -n "$2" ]; then printf '%s=%s\n' "$1" "$2" >> "$SETTINGS.tmp"; fi
+  chmod 600 "$SETTINGS.tmp" && mv "$SETTINGS.tmp" "$SETTINGS"
+}
+# Versions before 0.4.0 kept two options only in the service file.
+if [ -f "$PLIST" ] && [ ! -s "$SETTINGS" ]; then
+  if grep -q /usr/bin/caffeinate "$PLIST"; then set_setting KEEP_AWAKE 1; fi
+  OLD_SOCKS="$(sed -n 's/.*<key>TOR_SOCKS<\/key><string>\(..*\)<\/string>.*/\1/p' "$PLIST")"
+  if [ -n "$OLD_SOCKS" ]; then set_setting TOR_SOCKS "$OLD_SOCKS"; fi
+fi
+for NAME in KEEP_AWAKE TOR_SOCKS READ_RECEIPTS HEALTH_ALERT_MINUTES POLL_INTERVAL_MS SEND_TIMEOUT_MS \
+  SEND_GIVE_UP_MS SIMPLEX_BOT_NAME SIMPLEX_PORT TOR_SOCKS_PORT; do
+  # Set (even to nothing) means: remember it. NAME= ./install.sh removes a setting.
+  if eval "[ -n \"\${$NAME+x}\" ]"; then eval "VALUE=\$$NAME"; set_setting "$NAME" "$VALUE"; fi
+done
+KEEP_AWAKE="$(get_setting KEEP_AWAKE)"; KEEP_AWAKE="${KEEP_AWAKE:-0}"
+TOR_SOCKS="$(get_setting TOR_SOCKS)"
+if [ -s "$SETTINGS" ]; then sed 's/^/    /' "$SETTINGS"; else echo "    Defaults"; fi
 
 echo "==> Bun"
 BUN="$(command -v bun || true)"
@@ -37,18 +63,10 @@ fi
 echo "    $("$BUN" --version) at $BUN"
 
 echo "==> SimpleX CLI"
-case "$(uname -m)" in
-  arm64) ASSET="simplex-chat-macos-aarch64" ;;
-  x86_64) ASSET="simplex-chat-macos-x86-64" ;;
-  *) echo "Unsupported CPU: $(uname -m)"; exit 1 ;;
-esac
 mkdir -p bin
 if [ ! -x bin/simplex-chat ] || [ "${UPDATE_SIMPLEX:-0}" = "1" ]; then
-  curl -fL --progress-bar -o bin/simplex-chat.download \
-    "https://github.com/simplex-chat/simplex-chat/releases/latest/download/$ASSET"
-  chmod +x bin/simplex-chat.download
-  xattr -d com.apple.quarantine bin/simplex-chat.download 2>/dev/null || true
-  mv bin/simplex-chat.download bin/simplex-chat
+  "$BUN" run scripts/fetch-simplex.ts "$DIR/bin/simplex-chat"
+  xattr -d com.apple.quarantine bin/simplex-chat 2>/dev/null || true
 fi
 # The macOS CLI is linked against Homebrew's OpenSSL. Instead of requiring Homebrew,
 # put libcrypto in bin/lib and point the binary there.
@@ -95,8 +113,10 @@ if [ "$BRIDGE_TOR" = "off" ]; then
 elif [ -n "$TOR_SOCKS" ]; then
   echo "    Using your existing Tor at $TOR_SOCKS"
 else
-  if [ ! -x "$TORBIN" ] || [ "${UPDATE_TOR:-0}" = "1" ]; then
-    "$BUN" run scripts/fetch-tor.ts "$DIR/bin/tor"
+  # Downloads only if the pinned version isn't there yet.
+  if ! "$BUN" run scripts/fetch-tor.ts "$DIR/bin/tor"; then
+    [ -x "$TORBIN" ] || exit 1
+    echo "    Keeping the Tor that is already installed. Run ./install.sh again later to update it."
   fi
   xattr -dr com.apple.quarantine bin/tor 2>/dev/null || true
   if ! TORV="$(run_tor)" || ! echo "$TORV" | grep -q "^Tor version"; then
@@ -138,7 +158,6 @@ cat > "$PLIST" <<EOF
   <key>EnvironmentVariables</key><dict>
     <key>PATH</key><string>/usr/bin:/bin:/usr/sbin:/sbin</string>
     <key>BRIDGE_TOR</key><string>$(xml "$BRIDGE_TOR")</string>
-    <key>TOR_SOCKS</key><string>$(xml "$TOR_SOCKS")</string>
   </dict>
 </dict>
 </plist>
@@ -152,7 +171,22 @@ for OLD in "$HOME"/Library/LaunchAgents/*.session-simplex-bridge.plist; do
   launchctl bootout "gui/$(id -u)" "$OLD" 2>/dev/null || true
   rm -f "$OLD"
 done
-launchctl bootstrap "gui/$(id -u)" "$PLIST"
+# "bootout" returns before the old bridge has really stopped (SimpleX and Tor need a few
+# seconds), and until then "bootstrap" fails with "5: Input/output error". So wait and retry.
+STARTED=0
+for _ in $(seq 1 30); do
+  if ! launchctl print "gui/$(id -u)/$LABEL" >/dev/null 2>&1 &&
+    ERR="$(launchctl bootstrap "gui/$(id -u)" "$PLIST" 2>&1)"; then
+    STARTED=1
+    break
+  fi
+  sleep 2
+done
+if [ "$STARTED" != "1" ]; then
+  echo "    Could not start the background service: ${ERR:-the old one is still stopping}"
+  echo "    Try again in a minute: launchctl bootstrap gui/$(id -u) \"$PLIST\""
+  exit 1
+fi
 echo "    Running. Log: $LOG"
 [ "$KEEP_AWAKE" = "1" ] && echo "    Keeps the Mac awake while it is on power."
 

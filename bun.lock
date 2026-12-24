@@ -5,7 +5,8 @@
     "": {
       "name": "session-simplex-bridge",
       "dependencies": {
-        "@session.js/client": "^0.0.57",
+        "@session.js/bun-network": "1.0.15",
+        "@session.js/client": "0.0.57",
         "@session.js/keypair": "^1.0.8",
         "@session.js/mnemonic": "^1.0.6",
         "@session.js/types": "^1.0.19",
@@ -16,6 +17,9 @@
         "typescript": "^5.6.0",
       },
     },
+  },
+  "patchedDependencies": {
+    "@session.js/bun-network@1.0.15": "patches/@session.js%2Fbun-network@1.0.15.patch",
   },
   "packages": {
     "@noble/ciphers": ["@noble/ciphers@2.4.0", "", {}, "sha512-AnjFn0Jv92laAkvMrghlFZq4qQCIN/4DxFV/eooqtC2YTjB7kBeLMS2T9KJX4Dn+ZVXLOwK0lSgqDtx9gvxtiw=="],

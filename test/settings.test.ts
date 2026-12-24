@@ -1,0 +1,20 @@
+import fs from "node:fs";
+import path from "node:path";
+import { parseSettings, loadSettings, num, SETTINGS } from "../src/settings.ts";
+import { ok, done } from "./util.ts";
+
+const { values, ignored } = parseSettings("# note\nREAD_RECEIPTS=off\n\nHEALTH_ALERT_MINUTES = 10\nKEEP_AWAKE=1\nBRIDGE_TOR=off\nnonsense\n");
+ok(values.READ_RECEIPTS === "off" && values.HEALTH_ALERT_MINUTES === "10", "reads settings, comments and spaces");
+ok(!("BRIDGE_TOR" in values) && ignored.join() === "BRIDGE_TOR,nonsense", "the file can't turn Tor off, unknown lines are reported");
+const file = path.join(process.env.BRIDGE_DATA_DIR!, "settings.env");
+fs.writeFileSync(file, "READ_RECEIPTS=off\nPOLL_INTERVAL_MS=9000\n");
+const env: Record<string, string | undefined> = { POLL_INTERVAL_MS: "100" };
+loadSettings(file, env);
+ok(env.READ_RECEIPTS === "off" && env.POLL_INTERVAL_MS === "100", "the environment wins over the file");
+ok(loadSettings(file + "-missing", {}).length === 0, "a missing file is fine");
+ok(num("abc", 5) === 5 && num("", 5) === 5 && num("-1", 5) === 5 && num("0", 30, 0) === 0 && num("7", 5) === 7, "invalid numbers fall back to the default");
+const installer = fs.readFileSync(path.join(import.meta.dir, "..", "install.sh"), "utf8");
+ok(SETTINGS.every((s) => new RegExp(`\\b${s}\\b`).test(installer.split("for NAME in")[1].split("; do")[0])), "install.sh remembers every setting the bridge knows");
+const { config } = await import("../src/config.ts");
+ok(config.readReceipts === false && config.pollIntervalMs === 9000, "the bridge uses settings.env");
+done();

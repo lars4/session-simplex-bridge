@@ -55,6 +55,16 @@ export class Tor {
     }
   }
 
+  /** Restarts the bundled Tor (fresh connections). Does nothing for an external Tor. */
+  async restart() {
+    const proc = this.proc;
+    if (this.stopped || this.external || !proc || proc.exitCode !== null) return;
+    this.restartDelay = 1000;
+    proc.kill("SIGTERM"); // the exit handler starts a new one
+    await Promise.race([proc.exited, Bun.sleep(5000)]);
+    if (proc.exitCode === null) proc.kill("SIGKILL");
+  }
+
   private setReady(ready: boolean) {
     if (ready === this.ready) return;
     this.ready = ready;

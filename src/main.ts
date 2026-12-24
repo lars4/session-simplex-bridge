@@ -1,10 +1,12 @@
 import fs from "node:fs";
 import { Session, Poller, ready } from "@session.js/client";
-import { ensureDirs, paths, config } from "./config.ts";
+import { BunNetwork } from "@session.js/bun-network";
+import { ensureDirs, paths, config, ignoredSettings } from "./config.ts";
 import { log, errMsg, shortId } from "./log.ts";
 import { store, sessionStorage } from "./store.ts";
 import { getSecret } from "./secrets.ts";
 import { SimplexClient } from "./simplex.ts";
+import { SessionNetwork, useStableTimestamps } from "./session-net.ts";
 import { Bridge } from "./bridge.ts";
 import { Tor } from "./tor.ts";
 import { startTorHttpProxy, forceFetchThroughProxy, proxyBypassProblem } from "./tor-proxy.ts";
@@ -38,6 +40,7 @@ function releaseLock() {
 ensureDirs();
 acquireLock();
 store.load();
+if (ignoredSettings.length) log.warn("Ignored unknown lines in settings.env:", ignoredSettings.join(", "));
 
 const mnemonic = getSecret("session-mnemonic");
 const dbKey = getSecret("simplex-db-key");
@@ -100,7 +103,8 @@ if (config.tor) {
 }
 
 await ready;
-const session = new Session({ storage: sessionStorage });
+const session = new Session({ storage: sessionStorage, network: new SessionNetwork(new BunNetwork()) });
+useStableTimestamps(session);
 session.setMnemonic(mnemonic, store.state.sessionDisplayName);
 const poller = new Poller({ interval: null }); // the bridge drives polling itself
 session.addPoller(poller);
@@ -111,5 +115,6 @@ bridge = new Bridge(simplex, session, poller, {
   isReady: () => !tor || tor.ready,
   status: () => (tor ? tor.status() : "direct (Tor turned off)"),
   newCircuit,
+  restart: async () => tor?.restart(),
 });
 bridge.start();
